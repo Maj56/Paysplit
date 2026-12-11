@@ -26,4 +26,5 @@ class WalletResponse(BaseModel):
     name: str
     balance: Decimal
     currency: str
+    is_main: bool
     created_at: datetime

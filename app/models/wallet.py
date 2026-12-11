@@ -10,6 +10,7 @@ from sqlalchemy import (
     ForeignKey,
     Numeric,
     String,
+    Boolean,
     func
 )
 
@@ -62,6 +63,13 @@ class Wallet(Base):
         String(3),
         default="NGN",
         server_default="NGN",
+        nullable=False
+    )
+
+    is_main: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default="false",
         nullable=False
     )
 

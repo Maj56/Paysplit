@@ -78,20 +78,20 @@ class SplitService:
                     "split_run_id": str(existing_run.id)
                 }
 
+            # Always use the designated main NGN wallet.
             wallet = db.scalar(
                 select(Wallet)
                 .where(
                     Wallet.user_id == user_id,
+                    Wallet.is_main.is_(True),
                     Wallet.currency == "NGN"
                 )
-                .order_by(Wallet.created_at.asc())
-                .limit(1)
                 .with_for_update()
             )
 
             if wallet is None:
                 raise SplitServiceError(
-                    "User wallet was not found."
+                    "User main NGN wallet was not found."
                 )
 
             rules = db.scalars(
@@ -276,9 +276,18 @@ class SplitService:
 
                     wallet = db.scalar(
                         select(Wallet)
-                        .where(Wallet.id == wallet.id)
+                        .where(
+                            Wallet.id == wallet.id,
+                            Wallet.user_id == user_id,
+                            Wallet.is_main.is_(True)
+                        )
                         .with_for_update()
                     )
+
+                    if wallet is None:
+                        raise SplitServiceError(
+                            "Main wallet was not found."
+                        )
 
                     wallet_ledger = db.scalar(
                         select(LedgerAccount)
@@ -312,6 +321,11 @@ class SplitService:
 
                     amount_kobo = int(amount * Decimal("100"))
 
+                    if Decimal(str(wallet.balance)) < amount:
+                        raise SplitServiceError(
+                            "Insufficient wallet balance for payout."
+                        )
+
                     LedgerService.post_journal(
                         db=db,
                         reference=f"payout_{transaction.id.hex}",
@@ -330,11 +344,6 @@ class SplitService:
                             }
                         ]
                     )
-
-                    if Decimal(str(wallet.balance)) < amount:
-                        raise SplitServiceError(
-                            "Insufficient wallet balance for payout."
-                        )
 
                     wallet.balance = (
                         Decimal(str(wallet.balance)) - amount
@@ -357,18 +366,22 @@ class SplitService:
 
             except FlutterwaveError:
                 db.rollback()
+
                 logger.exception(
                     "Flutterwave payout requires reconciliation: %s",
                     idempotency_key
                 )
+
                 pending_count += 1
 
             except Exception:
                 db.rollback()
+
                 logger.exception(
                     "Split allocation failed: %s",
                     idempotency_key
                 )
+
                 pending_count += 1
 
         try:

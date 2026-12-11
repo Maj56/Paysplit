@@ -6,10 +6,15 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.dependencies import get_db, get_current_user
+
 from app.models.user import User
 from app.models.wallet import Wallet
 from app.models.ledger_account import LedgerAccount
-from app.schemas.wallet import WalletCreate, WalletResponse
+
+from app.schemas.wallet import (
+    WalletCreate,
+    WalletResponse
+)
 
 
 router = APIRouter(
@@ -22,7 +27,10 @@ def require_verified_kyc(current_user: User):
     if current_user.kyc_status != "verified":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Complete and pass BVN or NIN verification before accessing wallets."
+            detail=(
+                "Complete and pass BVN or NIN verification "
+                "before accessing wallets."
+            )
         )
 
 
@@ -41,7 +49,8 @@ def create_wallet(
     wallet = Wallet(
         name=payload.name,
         currency=payload.currency.upper(),
-        user_id=current_user.id
+        user_id=current_user.id,
+        is_main=False
     )
 
     db.add(wallet)
@@ -60,6 +69,7 @@ def create_wallet(
         )
 
         db.add(ledger_account)
+
         db.commit()
         db.refresh(wallet)
 
@@ -80,13 +90,47 @@ def get_my_wallets(
 ):
     require_verified_kyc(current_user)
 
-    statement = select(Wallet).where(
-        Wallet.user_id == current_user.id
+    statement = (
+        select(Wallet)
+        .where(
+            Wallet.user_id == current_user.id
+        )
+        .order_by(
+            Wallet.is_main.desc(),
+            Wallet.created_at.asc()
+        )
     )
 
     wallets = db.scalars(statement).all()
 
     return wallets
+
+
+@router.get(
+    "/main",
+    response_model=WalletResponse
+)
+def get_main_wallet(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    require_verified_kyc(current_user)
+
+    wallet = db.scalar(
+        select(Wallet).where(
+            Wallet.user_id == current_user.id,
+            Wallet.is_main.is_(True),
+            Wallet.currency == "NGN"
+        )
+    )
+
+    if wallet is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Main wallet not found."
+        )
+
+    return wallet
 
 
 @router.get(
@@ -100,17 +144,17 @@ def get_wallet(
 ):
     require_verified_kyc(current_user)
 
-    statement = select(Wallet).where(
-        Wallet.id == wallet_id,
-        Wallet.user_id == current_user.id
+    wallet = db.scalar(
+        select(Wallet).where(
+            Wallet.id == wallet_id,
+            Wallet.user_id == current_user.id
+        )
     )
-
-    wallet = db.scalar(statement)
 
     if wallet is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Wallet not found"
+            detail="Wallet not found."
         )
 
     return wallet

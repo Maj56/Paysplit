@@ -5,7 +5,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.dependencies import get_db, get_current_user
+
 from app.models.user import User
+from app.models.wallet import Wallet
+from app.models.ledger_account import LedgerAccount
 
 from app.schemas.auth import (
     RegisterRequest,
@@ -68,9 +71,37 @@ async def register_user(
         kyc_status="not_started"
     )
 
-    db.add(user)
-
     try:
+        # Create the user first.
+        db.add(user)
+        db.flush()
+
+        # Every new user receives a main NGN wallet.
+        wallet = Wallet(
+            user_id=user.id,
+            name="Main Wallet",
+            balance=0,
+            currency="NGN",
+            is_main=True
+        )
+
+        db.add(wallet)
+        db.flush()
+
+        # Create the ledger account linked to the main wallet.
+        ledger_account = LedgerAccount(
+            user_id=user.id,
+            wallet_id=wallet.id,
+            name="Main Wallet Ledger",
+            account_type="wallet",
+            normal_balance="credit",
+            balance_kobo=0,
+            currency="NGN"
+        )
+
+        db.add(ledger_account)
+
+        # Save all three records together.
         db.commit()
         db.refresh(user)
 
@@ -82,6 +113,11 @@ async def register_user(
             detail="An account with this email already exists."
         ) from error
 
+    except Exception:
+        db.rollback()
+        raise
+
+    # Send email verification OTP after successful registration.
     try:
         service = EmailVerificationService(db)
         await service.send_otp(user)

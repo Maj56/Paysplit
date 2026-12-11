@@ -270,20 +270,20 @@ class DepositService:
                     "message": "This provider reference has already been processed."
                 }
 
+            # Always select the user's designated main NGN wallet.
             wallet = db.scalar(
                 select(Wallet)
                 .where(
                     Wallet.user_id == account.user_id,
+                    Wallet.is_main.is_(True),
                     Wallet.currency == "NGN"
                 )
-                .order_by(Wallet.created_at.asc())
-                .limit(1)
                 .with_for_update()
             )
 
             if wallet is None:
                 raise DepositServiceError(
-                    "The user does not have a main wallet."
+                    "The user does not have a main NGN wallet."
                 )
 
             clearing_account = self.get_or_create_clearing_account(db)
@@ -367,10 +367,12 @@ class DepositService:
 
         except Exception:
             db.rollback()
+
             logger.exception(
                 "Deposit processing failed for transaction %s",
                 transaction_id
             )
+
             raise
 
         # The deposit is already committed.
@@ -393,7 +395,9 @@ class DepositService:
 
             split_result = {
                 "status": "retry_required",
-                "message": "Deposit credited. Split execution requires reconciliation."
+                "message": (
+                    "Deposit credited. Split execution requires reconciliation."
+                )
             }
 
         return {
