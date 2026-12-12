@@ -106,3 +106,16 @@ class SplitRuleResponse(BaseModel):
     wallet_id: UUID | None
     beneficiary_id: UUID | None
     created_at: datetime
+
+
+class ManualSplitRequest(BaseModel):
+    source_reference: str = Field(
+        min_length=1,
+        max_length=150
+    )
+
+    amount: Decimal = Field(
+        gt=0,
+        max_digits=18,
+        decimal_places=2
+    )

@@ -7,8 +7,6 @@ from sqlalchemy import engine_from_config, pool
 from alembic import context
 
 from app.database import Base
-
-# Import all models so Alembic detects their tables.
 import app.models
 
 
@@ -17,7 +15,13 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-database_url = os.getenv("DATABASE_URL")
+
+# Prefer an explicitly supplied Alembic URL.
+# Fall back to DATABASE_URL when no URL is supplied.
+database_url = config.get_main_option("sqlalchemy.url")
+
+if not database_url:
+    database_url = os.getenv("DATABASE_URL")
 
 if not database_url:
     raise RuntimeError("DATABASE_URL is not configured")

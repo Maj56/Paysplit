@@ -8,6 +8,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     String,
+    UniqueConstraint,
     func
 )
 from sqlalchemy.dialects.postgresql import UUID
@@ -23,6 +24,18 @@ class LedgerAccount(Base):
         CheckConstraint(
             "balance_kobo >= 0",
             name="check_ledger_balance_nonnegative"
+        ),
+        CheckConstraint(
+            "normal_balance IN ('debit', 'credit')",
+            name="check_ledger_normal_balance"
+        ),
+        CheckConstraint(
+            "currency = upper(currency) AND length(currency) = 3",
+            name="check_ledger_currency_format"
+        ),
+        UniqueConstraint(
+            "wallet_id",
+            name="uq_ledger_accounts_wallet_id"
         ),
     )
 
@@ -41,9 +54,12 @@ class LedgerAccount(Base):
 
     wallet_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("wallets.id"),
-        nullable=True,
-        unique=True
+        ForeignKey(
+            "wallets.id",
+            name="fk_ledger_accounts_wallet_id_wallets",
+            ondelete="RESTRICT"
+        ),
+        nullable=True
     )
 
     name: Mapped[str] = mapped_column(
@@ -64,12 +80,14 @@ class LedgerAccount(Base):
     balance_kobo: Mapped[int] = mapped_column(
         BigInteger,
         default=0,
+        server_default="0",
         nullable=False
     )
 
     currency: Mapped[str] = mapped_column(
         String(3),
         default="NGN",
+        server_default="NGN",
         nullable=False
     )
 

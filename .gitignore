@@ -19,3 +19,13 @@ htmlcov/
 
 # IDE settings
 .vscode/
+
+# Local database backups
+*.dump
+
+# Archived migration history
+migrations_versions_backup/
+
+# Temporary migration testing files
+baseline_alembic.ini
+baseline_migrations/

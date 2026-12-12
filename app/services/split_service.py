@@ -41,6 +41,335 @@ class SplitService:
             rounding=ROUND_DOWN
         )
 
+    @staticmethod
+    def _get_transfer_status(transfer: dict) -> str:
+        if not isinstance(transfer, dict):
+            return ""
+
+        data = transfer.get("data")
+
+        if isinstance(data, dict):
+            transfer = data
+
+        return str(
+            transfer.get("status", "")
+        ).upper()
+
+    async def _find_transfer(
+        self,
+        flutterwave: FlutterwaveService,
+        transaction: Transaction
+    ):
+        transfer = await flutterwave.get_transfer_by_reference(
+            transaction.idempotency_key
+        )
+
+        if transfer is not None:
+            return transfer
+
+        if transaction.provider_reference:
+            try:
+                transfer_id = int(transaction.provider_reference)
+
+                return await flutterwave.get_transfer(
+                    transfer_id
+                )
+
+            except (ValueError, TypeError):
+                pass
+
+        return None
+
+    def _release_reservation(
+        self,
+        db: Session,
+        transaction_id: uuid.UUID
+    ):
+        transaction = db.scalar(
+            select(Transaction)
+            .where(Transaction.id == transaction_id)
+            .with_for_update()
+        )
+
+        if transaction is None:
+            raise SplitServiceError(
+                "Transaction not found during reservation release."
+            )
+
+        if transaction.reservation_status == "released":
+            return
+
+        if transaction.reservation_status == "settled":
+            return
+
+        if transaction.reservation_status != "reserved":
+            return
+
+        wallet = db.scalar(
+            select(Wallet)
+            .where(Wallet.id == transaction.wallet_id)
+            .with_for_update()
+        )
+
+        if wallet is None:
+            raise SplitServiceError(
+                "Reserved wallet could not be found."
+            )
+
+        amount = Decimal(str(transaction.amount))
+        reserved = Decimal(str(wallet.reserved_balance))
+
+        if reserved < amount:
+            raise SplitServiceError(
+                "Wallet reservation balance is inconsistent."
+            )
+
+        wallet.reserved_balance = reserved - amount
+
+        transaction.status = "failed"
+        transaction.reservation_status = "released"
+
+        db.commit()
+
+    def _settle_reservation(
+        self,
+        db: Session,
+        transaction_id: uuid.UUID
+    ):
+        transaction = db.scalar(
+            select(Transaction)
+            .where(Transaction.id == transaction_id)
+            .with_for_update()
+        )
+
+        if transaction is None:
+            raise SplitServiceError(
+                "Transaction not found during settlement."
+            )
+
+        if transaction.reservation_status == "settled":
+            return
+
+        if transaction.reservation_status != "reserved":
+            raise SplitServiceError(
+                "Transaction has no active wallet reservation."
+            )
+
+        wallet = db.scalar(
+            select(Wallet)
+            .where(
+                Wallet.id == transaction.wallet_id,
+                Wallet.user_id.is_not(None)
+            )
+            .with_for_update()
+        )
+
+        if wallet is None:
+            raise SplitServiceError(
+                "Reserved wallet could not be found."
+            )
+
+        amount = Decimal(str(transaction.amount))
+        balance = Decimal(str(wallet.balance))
+        reserved = Decimal(str(wallet.reserved_balance))
+
+        if balance < amount:
+            raise SplitServiceError(
+                "Wallet balance is insufficient for settlement."
+            )
+
+        if reserved < amount:
+            raise SplitServiceError(
+                "Wallet reservation balance is inconsistent."
+            )
+
+        wallet_ledger = db.scalar(
+            select(LedgerAccount)
+            .where(
+                LedgerAccount.wallet_id == wallet.id
+            )
+            .with_for_update()
+        )
+
+        if wallet_ledger is None:
+            raise SplitServiceError(
+                "Wallet ledger account was not found."
+            )
+
+        clearing_account = db.scalar(
+            select(LedgerAccount)
+            .where(
+                LedgerAccount.name ==
+                "Flutterwave Collection Clearing",
+                LedgerAccount.user_id.is_(None),
+                LedgerAccount.wallet_id.is_(None),
+                LedgerAccount.currency == "NGN"
+            )
+            .with_for_update()
+        )
+
+        if clearing_account is None:
+            raise SplitServiceError(
+                "Collection clearing account was not found."
+            )
+
+        amount_kobo = int(amount * Decimal("100"))
+
+        if amount_kobo <= 0:
+            raise SplitServiceError(
+                "Invalid payout amount."
+            )
+
+        LedgerService.post_journal(
+            db=db,
+            reference=f"payout_{transaction.id.hex}",
+            description="PaySplit beneficiary bank transfer",
+            split_run_id=transaction.split_run_id,
+            entries=[
+                {
+                    "ledger_account_id": wallet_ledger.id,
+                    "entry_type": "debit",
+                    "amount_kobo": amount_kobo
+                },
+                {
+                    "ledger_account_id": clearing_account.id,
+                    "entry_type": "credit",
+                    "amount_kobo": amount_kobo
+                }
+            ]
+        )
+
+        wallet.balance = balance - amount
+        wallet.reserved_balance = reserved - amount
+
+        transaction.status = "successful"
+        transaction.reservation_status = "settled"
+
+        db.commit()
+
+    async def _reconcile_transaction(
+        self,
+        db: Session,
+        flutterwave: FlutterwaveService,
+        transaction_id: uuid.UUID,
+        submit_new_transfer: bool,
+        beneficiary: Beneficiary | None = None,
+        rule_name: str | None = None
+    ):
+
+        transaction = db.get(
+            Transaction,
+            transaction_id
+        )
+
+        if transaction is None:
+            raise SplitServiceError(
+                "Transaction not found."
+            )
+
+        if transaction.reservation_status == "settled":
+            return
+
+        if transaction.reservation_status == "released":
+            return
+
+        if transaction.reservation_status != "reserved":
+            return
+
+        transfer = await self._find_transfer(
+            flutterwave,
+            transaction
+        )
+
+        if transfer is None and submit_new_transfer:
+
+            if beneficiary is None:
+                logger.warning(
+                    "No beneficiary details available for transfer %s",
+                    transaction.idempotency_key
+                )
+                return
+
+            try:
+                response = await flutterwave.initiate_bank_transfer(
+                    bank_code=beneficiary.bank_code,
+                    account_number=beneficiary.account_number,
+                    amount=Decimal(str(transaction.amount)),
+                    reference=transaction.idempotency_key,
+                    beneficiary_name=beneficiary.account_name,
+                    narration=f"PaySplit: {rule_name or 'Split payout'}"
+                )
+
+                if isinstance(response, dict):
+                    response_data = response.get("data")
+
+                    if isinstance(response_data, dict):
+                        response = response_data
+
+                    transfer_id = response.get("id")
+
+                    if transfer_id is not None:
+                        transaction.provider_reference = str(
+                            transfer_id
+                        )
+                        db.commit()
+
+                transfer = await self._find_transfer(
+                    flutterwave,
+                    transaction
+                )
+
+            except FlutterwaveError:
+                db.rollback()
+
+                logger.exception(
+                    "Flutterwave transfer outcome requires reconciliation: %s",
+                    transaction.idempotency_key
+                )
+
+                # Do not submit again when the outcome is uncertain.
+                transfer = await self._find_transfer(
+                    flutterwave,
+                    transaction
+                )
+
+        if transfer is None:
+            logger.warning(
+                "Transfer is not yet available for reconciliation: %s",
+                transaction.idempotency_key
+            )
+            return
+
+        transfer_status = self._get_transfer_status(
+            transfer
+        )
+
+        if transfer_status in (
+            "SUCCESSFUL",
+            "SUCCESS",
+            "COMPLETED"
+        ):
+            self._settle_reservation(
+                db,
+                transaction_id
+            )
+
+        elif transfer_status in (
+            "FAILED",
+            "FAILURE"
+        ):
+            self._release_reservation(
+                db,
+                transaction_id
+            )
+
+        else:
+            logger.info(
+                "Transfer remains pending: %s (%s)",
+                transaction.idempotency_key,
+                transfer_status
+            )
+
     async def execute_split(
         self,
         db: Session,
@@ -52,33 +381,22 @@ class SplitService:
         try:
             total_amount = Decimal(str(total_amount))
 
-            if not total_amount.is_finite() or total_amount <= 0:
+            if (
+                not total_amount.is_finite()
+                or total_amount <= 0
+            ):
                 raise SplitServiceError(
                     "Invalid split amount."
                 )
 
-            if not source_reference:
+            if (
+                not source_reference
+                or len(source_reference) > 150
+            ):
                 raise SplitServiceError(
-                    "A source reference is required."
+                    "A valid source reference is required."
                 )
 
-            existing_run = db.scalar(
-                select(SplitRun)
-                .where(
-                    SplitRun.user_id == user_id,
-                    SplitRun.source_reference == source_reference
-                )
-                .with_for_update()
-            )
-
-            if existing_run is not None:
-                return {
-                    "status": existing_run.status,
-                    "message": "This split run already exists.",
-                    "split_run_id": str(existing_run.id)
-                }
-
-            # Always use the designated main NGN wallet.
             wallet = db.scalar(
                 select(Wallet)
                 .where(
@@ -94,314 +412,293 @@ class SplitService:
                     "User main NGN wallet was not found."
                 )
 
-            rules = db.scalars(
-                select(SplitRule)
+            existing_run = db.scalar(
+                select(SplitRun)
                 .where(
-                    SplitRule.user_id == user_id,
-                    SplitRule.is_active.is_(True)
+                    SplitRun.user_id == user_id,
+                    SplitRun.source_reference == source_reference
                 )
-                .order_by(
-                    SplitRule.priority.asc(),
-                    SplitRule.created_at.asc()
-                )
-            ).all()
-
-            split_run = SplitRun(
-                user_id=user_id,
-                source_reference=source_reference,
-                total_amount=total_amount,
-                currency="NGN",
-                status="pending"
+                .with_for_update()
             )
 
-            db.add(split_run)
-            db.flush()
+            new_transactions = {}
 
-            if not rules:
-                split_run.status = "completed"
-                db.commit()
+            if existing_run is None:
 
-                return {
-                    "status": "completed",
-                    "message": "No active split rules. Funds remain in the main wallet.",
-                    "split_run_id": str(split_run.id)
-                }
-
-            allocations = []
-            allocated_total = Decimal("0.00")
-
-            for rule in rules:
-
-                if rule.allocation_type == "percentage":
-                    allocation = (
-                        total_amount *
-                        Decimal(str(rule.amount)) /
-                        Decimal("100")
+                rules = db.scalars(
+                    select(SplitRule)
+                    .where(
+                        SplitRule.user_id == user_id,
+                        SplitRule.is_active.is_(True)
                     )
-
-                elif rule.allocation_type == "fixed":
-                    allocation = Decimal(str(rule.amount))
-
-                else:
-                    raise SplitServiceError(
-                        "Unsupported allocation type."
+                    .order_by(
+                        SplitRule.priority.asc(),
+                        SplitRule.created_at.asc()
                     )
+                ).all()
 
-                allocation = self.whole_naira(allocation)
-
-                if allocation <= 0:
-                    continue
-
-                allocated_total += allocation
-
-                if allocated_total > total_amount:
-                    raise SplitServiceError(
-                        "Split rules allocate more than the deposited amount."
-                    )
-
-                if rule.wallet_id is not None:
-
-                    if rule.wallet_id != wallet.id:
-                        raise SplitServiceError(
-                            "A split rule references an unsupported wallet."
-                        )
-
-                    # This allocation stays in the main wallet.
-                    continue
-
-                if rule.beneficiary_id is None:
-                    raise SplitServiceError(
-                        "A split rule has no valid destination."
-                    )
-
-                beneficiary = db.scalar(
-                    select(Beneficiary).where(
-                        Beneficiary.id == rule.beneficiary_id,
-                        Beneficiary.user_id == user_id
-                    )
-                )
-
-                if beneficiary is None:
-                    raise SplitServiceError(
-                        "A split rule references an invalid beneficiary."
-                    )
-
-                allocations.append({
-                    "rule": rule,
-                    "beneficiary": beneficiary,
-                    "amount": allocation
-                })
-
-            split_run.status = "processing"
-            db.commit()
-
-        except Exception:
-            db.rollback()
-            raise
-
-        flutterwave = FlutterwaveService()
-
-        successful_count = 0
-        pending_count = 0
-        failed_count = 0
-
-        for allocation in allocations:
-
-            rule = allocation["rule"]
-            beneficiary = allocation["beneficiary"]
-            amount = allocation["amount"]
-
-            idempotency_key = (
-                f"split_{split_run.id.hex}_{rule.id.hex}"
-            )
-
-            try:
-                existing_transaction = db.scalar(
-                    select(Transaction).where(
-                        Transaction.idempotency_key == idempotency_key
-                    )
-                )
-
-                if existing_transaction is not None:
-                    if existing_transaction.status == "successful":
-                        successful_count += 1
-                    elif existing_transaction.status == "failed":
-                        failed_count += 1
-                    else:
-                        pending_count += 1
-
-                    continue
-
-                transaction = Transaction(
-                    split_run_id=split_run.id,
-                    idempotency_key=idempotency_key,
-                    transaction_type="bank_transfer",
-                    destination_reference=beneficiary.account_number,
-                    amount=amount,
+                split_run = SplitRun(
+                    user_id=user_id,
+                    source_reference=source_reference,
+                    total_amount=total_amount,
                     currency="NGN",
                     status="pending"
                 )
 
-                db.add(transaction)
-                db.commit()
-                db.refresh(transaction)
+                db.add(split_run)
+                db.flush()
 
-                transfer = await flutterwave.initiate_bank_transfer(
-                    bank_code=beneficiary.bank_code,
-                    account_number=beneficiary.account_number,
-                    amount=amount,
-                    reference=idempotency_key,
-                    beneficiary_name=beneficiary.account_name,
-                    narration=f"PaySplit: {rule.name}"
+                allocations = []
+                allocated_total = Decimal("0.00")
+
+                for rule in rules:
+
+                    if rule.allocation_type == "percentage":
+                        allocation = (
+                            total_amount *
+                            Decimal(str(rule.amount)) /
+                            Decimal("100")
+                        )
+
+                    elif rule.allocation_type == "fixed":
+                        allocation = Decimal(
+                            str(rule.amount)
+                        )
+
+                    else:
+                        raise SplitServiceError(
+                            "Unsupported allocation type."
+                        )
+
+                    allocation = self.whole_naira(
+                        allocation
+                    )
+
+                    if allocation <= 0:
+                        continue
+
+                    allocated_total += allocation
+
+                    if allocated_total > total_amount:
+                        raise SplitServiceError(
+                            "Split rules allocate more than the deposited amount."
+                        )
+
+                    if rule.wallet_id is not None:
+
+                        if rule.wallet_id != wallet.id:
+                            raise SplitServiceError(
+                                "A split rule references an unsupported wallet."
+                            )
+
+                        # This allocation remains in the main wallet.
+                        continue
+
+                    if rule.beneficiary_id is None:
+                        raise SplitServiceError(
+                            "A split rule has no valid destination."
+                        )
+
+                    beneficiary = db.scalar(
+                        select(Beneficiary).where(
+                            Beneficiary.id == rule.beneficiary_id,
+                            Beneficiary.user_id == user_id
+                        )
+                    )
+
+                    if beneficiary is None:
+                        raise SplitServiceError(
+                            "A split rule references an invalid beneficiary."
+                        )
+
+                    allocations.append({
+                        "rule": rule,
+                        "beneficiary": beneficiary,
+                        "amount": allocation
+                    })
+
+                payout_total = sum(
+                    (
+                        item["amount"]
+                        for item in allocations
+                    ),
+                    Decimal("0.00")
                 )
 
-                transfer_id = int(transfer["id"])
-
-                transaction.provider_reference = str(transfer_id)
-                db.commit()
-
-                verified_transfer = await flutterwave.get_transfer(
-                    transfer_id
+                balance = Decimal(str(wallet.balance))
+                reserved = Decimal(
+                    str(wallet.reserved_balance)
                 )
 
-                transfer_status = str(
-                    verified_transfer.get("status", "")
-                ).upper()
+                available_balance = balance - reserved
 
-                if transfer_status in (
-                    "SUCCESSFUL",
-                    "SUCCESS",
-                    "COMPLETED"
-                ):
-
-                    wallet = db.scalar(
-                        select(Wallet)
-                        .where(
-                            Wallet.id == wallet.id,
-                            Wallet.user_id == user_id,
-                            Wallet.is_main.is_(True)
-                        )
-                        .with_for_update()
+                if payout_total > available_balance:
+                    raise SplitServiceError(
+                        "Insufficient available wallet balance after reservations."
                     )
 
-                    if wallet is None:
-                        raise SplitServiceError(
-                            "Main wallet was not found."
-                        )
+                for allocation in allocations:
 
-                    wallet_ledger = db.scalar(
-                        select(LedgerAccount)
-                        .where(
-                            LedgerAccount.wallet_id == wallet.id
-                        )
-                        .with_for_update()
+                    rule = allocation["rule"]
+                    beneficiary = allocation["beneficiary"]
+                    amount = allocation["amount"]
+
+                    idempotency_key = (
+                        f"split_{split_run.id.hex}_{rule.id.hex}"
                     )
 
-                    if wallet_ledger is None:
-                        raise SplitServiceError(
-                            "Wallet ledger account was not found."
-                        )
-
-                    clearing_account = db.scalar(
-                        select(LedgerAccount)
-                        .where(
-                            LedgerAccount.name ==
-                            "Flutterwave Collection Clearing",
-                            LedgerAccount.user_id.is_(None),
-                            LedgerAccount.wallet_id.is_(None),
-                            LedgerAccount.currency == "NGN"
-                        )
-                        .with_for_update()
-                    )
-
-                    if clearing_account is None:
-                        raise SplitServiceError(
-                            "Collection clearing account was not found."
-                        )
-
-                    amount_kobo = int(amount * Decimal("100"))
-
-                    if Decimal(str(wallet.balance)) < amount:
-                        raise SplitServiceError(
-                            "Insufficient wallet balance for payout."
-                        )
-
-                    LedgerService.post_journal(
-                        db=db,
-                        reference=f"payout_{transaction.id.hex}",
-                        description="PaySplit beneficiary bank transfer",
+                    transaction = Transaction(
                         split_run_id=split_run.id,
-                        entries=[
-                            {
-                                "ledger_account_id": wallet_ledger.id,
-                                "entry_type": "debit",
-                                "amount_kobo": amount_kobo
-                            },
-                            {
-                                "ledger_account_id": clearing_account.id,
-                                "entry_type": "credit",
-                                "amount_kobo": amount_kobo
-                            }
-                        ]
+                        wallet_id=wallet.id,
+                        idempotency_key=idempotency_key,
+                        transaction_type="bank_transfer",
+                        destination_reference=beneficiary.account_number,
+                        amount=amount,
+                        currency="NGN",
+                        status="pending",
+                        reservation_status="reserved"
                     )
 
-                    wallet.balance = (
-                        Decimal(str(wallet.balance)) - amount
+                    db.add(transaction)
+
+                    wallet.reserved_balance = (
+                        Decimal(str(wallet.reserved_balance))
+                        + amount
                     )
 
-                    transaction.status = "successful"
-                    db.commit()
+                    db.flush()
 
-                    successful_count += 1
+                    new_transactions[transaction.id] = {
+                        "beneficiary": beneficiary,
+                        "rule_name": rule.name
+                    }
 
-                elif transfer_status in ("FAILED", "FAILURE"):
-
-                    transaction.status = "failed"
-                    db.commit()
-                    failed_count += 1
-
+                if new_transactions:
+                    split_run.status = "processing"
                 else:
-                    # Never assume an unsettled transfer succeeded.
-                    pending_count += 1
+                    split_run.status = "completed"
 
-            except FlutterwaveError:
+                # Persist all reservations before external transfers.
+                db.commit()
+
+            else:
+                split_run = existing_run
+
+            transactions = db.scalars(
+                select(Transaction)
+                .where(
+                    Transaction.split_run_id == split_run.id
+                )
+                .order_by(Transaction.created_at.asc())
+            ).all()
+
+        except SplitServiceError:
+            db.rollback()
+            raise
+
+        except Exception:
+            db.rollback()
+            logger.exception("Unable to prepare split run.")
+            raise SplitServiceError(
+                "Unable to prepare split execution."
+            )
+
+        flutterwave = FlutterwaveService()
+
+        for transaction in transactions:
+
+            if transaction.reservation_status != "reserved":
+                continue
+
+            details = new_transactions.get(
+                transaction.id
+            )
+
+            try:
+                await self._reconcile_transaction(
+                    db=db,
+                    flutterwave=flutterwave,
+                    transaction_id=transaction.id,
+                    submit_new_transfer=details is not None,
+                    beneficiary=(
+                        details["beneficiary"]
+                        if details is not None
+                        else None
+                    ),
+                    rule_name=(
+                        details["rule_name"]
+                        if details is not None
+                        else None
+                    )
+                )
+
+            except LedgerServiceError:
                 db.rollback()
 
                 logger.exception(
-                    "Flutterwave payout requires reconciliation: %s",
-                    idempotency_key
+                    "Ledger settlement requires reconciliation: %s",
+                    transaction.id
                 )
-
-                pending_count += 1
 
             except Exception:
                 db.rollback()
 
                 logger.exception(
-                    "Split allocation failed: %s",
-                    idempotency_key
+                    "Payout reconciliation failed: %s",
+                    transaction.id
                 )
 
-                pending_count += 1
-
         try:
+            db.refresh(split_run)
+
+            final_transactions = db.scalars(
+                select(Transaction)
+                .where(
+                    Transaction.split_run_id == split_run.id
+                )
+            ).all()
+
+            successful_count = sum(
+                1 for item in final_transactions
+                if item.status == "successful"
+            )
+
+            failed_count = sum(
+                1 for item in final_transactions
+                if item.status == "failed"
+            )
+
+            pending_count = sum(
+                1 for item in final_transactions
+                if item.status == "pending"
+            )
+
             if pending_count:
                 split_run.status = "processing"
+
             elif failed_count:
                 split_run.status = "failed"
+
             else:
                 split_run.status = "completed"
 
             db.commit()
 
+            return {
+                "status": split_run.status,
+                "split_run_id": str(split_run.id),
+                "successful_transfers": successful_count,
+                "pending_transfers": pending_count,
+                "failed_transfers": failed_count
+            }
+
         except Exception:
             db.rollback()
-            raise
 
-        return {
-            "status": split_run.status,
-            "split_run_id": str(split_run.id),
-            "successful_transfers": successful_count,
-            "pending_transfers": pending_count,
-            "failed_transfers": failed_count
-        }
+            logger.exception(
+                "Unable to finalize split run."
+            )
+
+            raise SplitServiceError(
+                "Unable to finalize split execution."
+            )

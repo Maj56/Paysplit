@@ -30,6 +30,15 @@ class Transaction(Base):
             "status IN ('pending', 'successful', 'failed')",
             name="check_transaction_status"
         ),
+        CheckConstraint(
+            "reservation_status IN "
+            "('not_reserved', 'reserved', 'settled', 'released')",
+            name="check_transaction_reservation_status"
+        ),
+        CheckConstraint(
+            "reservation_status != 'reserved' OR wallet_id IS NOT NULL",
+            name="check_transaction_reserved_wallet"
+        ),
         UniqueConstraint(
             "idempotency_key",
             name="uq_transaction_idempotency_key"
@@ -46,6 +55,13 @@ class Transaction(Base):
         UUID(as_uuid=True),
         ForeignKey("split_runs.id"),
         nullable=False,
+        index=True
+    )
+
+    wallet_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("wallets.id", ondelete="RESTRICT"),
+        nullable=True,
         index=True
     )
 
@@ -78,6 +94,13 @@ class Transaction(Base):
     status: Mapped[str] = mapped_column(
         String(20),
         default="pending",
+        nullable=False
+    )
+
+    reservation_status: Mapped[str] = mapped_column(
+        String(20),
+        default="not_reserved",
+        server_default="not_reserved",
         nullable=False
     )
 
