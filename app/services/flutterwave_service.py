@@ -364,6 +364,79 @@ class FlutterwaveService:
 
         return data
 
+
+
+    async def get_transfer_by_reference(
+        self,
+        reference: str
+    ) -> dict | None:
+
+        if not reference or len(reference) > 255:
+            raise FlutterwaveError(
+                "A valid transfer reference is required."
+            )
+
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                response = await client.get(
+                    f"{self.base_url}/transfers",
+                    headers=self._headers(),
+                    params={
+                        "reference": reference,
+                        "page": "1",
+                        "page_size": "10"
+                    }
+                )
+
+                response.raise_for_status()
+
+        except httpx.HTTPStatusError as exc:
+            raise FlutterwaveError(
+                "Flutterwave could not search for the transfer. "
+                f"HTTP status: {exc.response.status_code}"
+            ) from exc
+
+        except httpx.RequestError as exc:
+            raise FlutterwaveError(
+                "Unable to connect to Flutterwave while searching "
+                "for the transfer."
+            ) from exc
+
+        result = self._parse_response(response)
+
+        if (
+            not isinstance(result, dict)
+            or result.get("status") != "success"
+        ):
+            raise FlutterwaveError(
+                result.get(
+                    "message",
+                    "Flutterwave transfer lookup failed."
+                )
+                if isinstance(result, dict)
+                else "Flutterwave returned an unexpected response."
+            )
+
+        transfers = result.get("data")
+
+        if not isinstance(transfers, list):
+            raise FlutterwaveError(
+                "Flutterwave returned an invalid transfer list."
+            )
+
+        for transfer in transfers:
+            if (
+                isinstance(transfer, dict)
+                and transfer.get("reference") == reference
+            ):
+                return transfer
+
+        return None
+
+
+
+
+
     async def get_transfer(
         self,
         transfer_id: int

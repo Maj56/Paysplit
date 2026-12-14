@@ -346,3 +346,31 @@ async def execute_manual_split(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Split execution failed."
         ) from exc
+
+@router.post(
+    "/reconcile",
+    status_code=status.HTTP_200_OK
+)
+async def reconcile_pending_transfers(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    require_verified_kyc(current_user)
+
+    try:
+        return await SplitService().reconcile_pending_transfers(
+            db=db,
+            user_id=current_user.id
+        )
+
+    except Exception as exc:
+        db.rollback()
+
+        logger.exception(
+            "Pending transfer reconciliation failed."
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to reconcile pending transfers."
+        ) from exc

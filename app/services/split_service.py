@@ -702,3 +702,80 @@ class SplitService:
             raise SplitServiceError(
                 "Unable to finalize split execution."
             )
+
+    async def reconcile_pending_transfers(
+        self,
+        db: Session,
+        user_id: uuid.UUID
+    ) -> dict:
+
+        transaction_ids = db.scalars(
+            select(Transaction.id)
+            .join(
+                SplitRun,
+                Transaction.split_run_id == SplitRun.id
+            )
+            .where(
+                SplitRun.user_id == user_id,
+                Transaction.reservation_status == "reserved"
+            )
+            .order_by(Transaction.created_at.asc())
+            .limit(100)
+        ).all()
+
+        flutterwave = FlutterwaveService()
+
+        checked = 0
+        errors = 0
+
+        for transaction_id in transaction_ids:
+            try:
+                await self._reconcile_transaction(
+                    db=db,
+                    flutterwave=flutterwave,
+                    transaction_id=transaction_id,
+                    submit_new_transfer=False
+                )
+
+                checked += 1
+
+            except Exception:
+                db.rollback()
+                errors += 1
+
+                logger.exception(
+                    "Pending transfer reconciliation failed: %s",
+                    transaction_id
+                )
+
+        db.expire_all()
+
+        settled = 0
+        released = 0
+        pending = 0
+
+        for transaction_id in transaction_ids:
+            transaction = db.get(
+                Transaction,
+                transaction_id
+            )
+
+            if transaction is None:
+                continue
+
+            if transaction.reservation_status == "settled":
+                settled += 1
+
+            elif transaction.reservation_status == "released":
+                released += 1
+
+            elif transaction.reservation_status == "reserved":
+                pending += 1
+
+        return {
+            "checked": checked,
+            "settled": settled,
+            "released": released,
+            "pending": pending,
+            "errors": errors
+        }
