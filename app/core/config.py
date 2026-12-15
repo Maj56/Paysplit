@@ -35,13 +35,24 @@ BREVO_BASE_URL = "https://api.brevo.com/v3"
 
 
 # Identity verification - Ninja
-NINJA_PUBLIC_KEY = os.getenv("NINJA_PUBLIC_KEY")
-NINJA_SECRET_KEY = os.getenv("NINJA_SECRET_KEY")
 
-NINJA_BASE_URL = os.getenv(
-    "NINJA_BASE_URL",
-    "https://api.sandbox.ninja.boucloud.io"
-).rstrip("/")
+NINJA_ENVIRONMENT = os.getenv(
+    "NINJA_ENVIRONMENT",
+    "sandbox"
+).strip().lower()
+
+if NINJA_ENVIRONMENT == "production":
+    load_dotenv(".env.production", override=True)
+
+elif NINJA_ENVIRONMENT != "sandbox":
+    raise RuntimeError(
+        "NINJA_ENVIRONMENT must be sandbox or production."
+    )
+
+NINJA_PUBLIC_KEY = get_required_env("NINJA_PUBLIC_KEY")
+NINJA_SECRET_KEY = get_required_env("NINJA_SECRET_KEY")
+
+NINJA_BASE_URL = get_required_env("NINJA_BASE_URL").rstrip("/")
 
 
 # Virtual accounts and payments - Flutterwave
