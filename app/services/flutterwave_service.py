@@ -43,7 +43,11 @@ class FlutterwaveService:
             ) from exc
 
     @staticmethod
-    def _extract_account(result: dict) -> dict:
+
+    def _extract_account(
+        result: dict,
+        account_name: str | None = None
+    ) -> dict:
 
         if not isinstance(result, dict):
             raise FlutterwaveError(
@@ -82,11 +86,12 @@ class FlutterwaveService:
         return {
             "account_number": str(account_number),
             "bank_name": bank_name,
-            "account_name": None,
+            "account_name": account_name,
             "provider_reference": order_ref,
             "provider_customer_id": None,
             "currency": "NGN"
         }
+
 
     async def create_permanent_account(
         self,
@@ -127,6 +132,10 @@ class FlutterwaveService:
                 "Customer phone number is required."
             )
 
+        customer_name = (
+            f"{first_name.strip()} {last_name.strip()}"
+        )
+
         payload = {
             "email": email,
             "currency": "NGN",
@@ -135,6 +144,7 @@ class FlutterwaveService:
             "phonenumber": phone_number,
             "is_permanent": True,
             "tx_ref": tx_ref,
+            "narration": customer_name,
             identity_type: identity_number
         }
 
@@ -161,8 +171,10 @@ class FlutterwaveService:
 
         result = self._parse_response(response)
 
-        return self._extract_account(result)
-
+        return self._extract_account(
+            result,
+            account_name=customer_name
+        )
     async def get_virtual_account(
         self,
         order_ref: str

@@ -103,7 +103,7 @@ class KYCService:
     ) -> None:
 
         account.account_number = details["account_number"]
-        account.account_name = details.get("account_name")
+        account.account_name = (details.get("account_name") or account.account_name)
         account.bank_name = details["bank_name"]
         account.bank_code = details.get("bank_code")
 
