@@ -280,6 +280,97 @@ class FlutterwaveService:
 
         return data
 
+
+    
+    async def create_bank_transfer_charge(
+        self,
+        amount: int,
+        email: str,
+        tx_ref: str,
+        fullname: str | None = None,
+        phone_number: str | None = None
+    ) -> dict:
+
+        if (
+            isinstance(amount, bool)
+            or not isinstance(amount, int)
+            or amount <= 0
+        ):
+            raise FlutterwaveError(
+                "Bank transfer amount must be greater than zero."
+            )
+
+        if not email or not tx_ref:
+            raise FlutterwaveError(
+                "Customer email and transaction reference are required."
+            )
+
+        payload = {
+            "amount": amount,
+            "email": email,
+            "currency": "NGN",
+            "tx_ref": tx_ref,
+            "is_permanent": False,
+            "narration": "PaySplit deposit"
+        }
+
+        if fullname:
+            payload["fullname"] = fullname
+
+        if phone_number:
+            payload["phone_number"] = phone_number
+
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                response = await client.post(
+                    f"{self.base_url}/charges?type=bank_transfer",
+                    headers=self._headers(),
+                    json=payload
+                )
+
+                response.raise_for_status()
+
+        except httpx.HTTPStatusError as exc:
+            raise FlutterwaveError(
+                "Flutterwave rejected the bank transfer request. "
+                f"HTTP status: {exc.response.status_code}"
+            ) from exc
+
+        except httpx.RequestError as exc:
+            raise FlutterwaveError(
+                "Unable to connect to Flutterwave."
+            ) from exc
+
+        result = self._parse_response(response)
+
+        if (
+            not isinstance(result, dict)
+            or result.get("status") != "success"
+        ):
+            raise FlutterwaveError(
+                "Flutterwave could not create the bank transfer."
+            )
+
+        meta = result.get("meta")
+
+        authorization = (
+            meta.get("authorization")
+            if isinstance(meta, dict)
+            else None
+        )
+
+        if (
+            not isinstance(authorization, dict)
+            or not authorization.get("transfer_account")
+            or not authorization.get("transfer_bank")
+        ):
+            raise FlutterwaveError(
+                "Flutterwave did not return valid bank account details."
+            )
+
+        return result
+
+
     async def initiate_bank_transfer(
         self,
         bank_code: str,

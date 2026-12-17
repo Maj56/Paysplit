@@ -30,6 +30,10 @@ class Deposit(Base):
             "provider_reference",
             name="uq_deposits_provider_reference"
         ),
+        UniqueConstraint(
+            "payment_reference",
+            name="uq_deposits_payment_reference"
+        ),
         CheckConstraint(
             "amount > 0",
             name="check_deposit_amount_positive"
@@ -53,10 +57,10 @@ class Deposit(Base):
         index=True
     )
 
-    dedicated_account_id: Mapped[uuid.UUID] = mapped_column(
+    dedicated_account_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("dedicated_accounts.id"),
-        nullable=False,
+        nullable=True,
         index=True
     )
 
@@ -67,14 +71,19 @@ class Deposit(Base):
         nullable=False
     )
 
-    provider_transaction_id: Mapped[str] = mapped_column(
+    provider_transaction_id: Mapped[str | None] = mapped_column(
         String(100),
-        nullable=False
+        nullable=True
     )
 
-    provider_reference: Mapped[str] = mapped_column(
+    provider_reference: Mapped[str | None] = mapped_column(
         String(150),
-        nullable=False
+        nullable=True
+    )
+
+    payment_reference: Mapped[str | None] = mapped_column(
+        String(150),
+        nullable=True
     )
 
     amount: Mapped[Decimal] = mapped_column(
