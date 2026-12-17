@@ -1,5 +1,6 @@
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from app.routers.auth import router as auth_router
 from app.routers.wallets import router as wallets_router
@@ -14,6 +15,18 @@ app = FastAPI(
     title="PaySplit API",
     description="Backend API for automated income distribution",
     version="1.0.0"
+)
+
+# Allow the PaySplit frontend to communicate with this backend.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 # Authentication

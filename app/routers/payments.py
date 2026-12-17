@@ -6,7 +6,9 @@ from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.core.config import FLUTTERWAVE_WEBHOOK_SECRET_HASH
-from app.dependencies import get_db
+from app.dependencies import get_db, get_current_user
+from app.models.user import User
+from app.schemas.payment import TemporaryDepositRequest
 
 from app.services.deposit_service import (
     DepositService,
@@ -22,6 +24,68 @@ router = APIRouter(
     prefix="/api/v1/payments",
     tags=["Payments"]
 )
+
+
+@router.post("/deposits/temporary")
+async def create_temporary_deposit(
+    request: TemporaryDepositRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """
+    Create a temporary Flutterwave bank-transfer deposit.
+
+    The authenticated user's wallet is credited only after
+    the payment has been verified through the webhook flow.
+    """
+
+    try:
+        service = DepositService()
+
+        result = await service.create_temporary_deposit(
+            db=db,
+            user_id=current_user.id,
+            amount=request.amount,
+            email=current_user.email,
+            fullname=current_user.full_name,
+            phone_number=current_user.phone_number
+        )
+
+        return result
+
+    except DepositServiceError as exc:
+        logger.warning(
+            "Temporary deposit creation failed for user %s: %s",
+            current_user.id,
+            str(exc)
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc)
+        ) from exc
+
+    except FlutterwaveError as exc:
+        logger.exception(
+            "Flutterwave temporary deposit creation failed for user %s.",
+            current_user.id
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Unable to create bank transfer details. Please try again."
+        ) from exc
+
+    except Exception as exc:
+        logger.exception(
+            "Unexpected temporary deposit error for user %s.",
+            current_user.id
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to create your deposit."
+        ) from exc
 
 
 @router.post("/flutterwave/webhook")
