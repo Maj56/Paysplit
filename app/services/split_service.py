@@ -289,10 +289,20 @@ class SplitService:
                     transaction.idempotency_key
                 )
                 return
+            flutterwave_bank_code = beneficiary.flutterwave_bank_code
+
+            if not flutterwave_bank_code:
+                logger.error(
+                    "Missing Flutterwave bank code for beneficiary %s. "
+                    "Transfer not submitted: %s",
+                    beneficiary.id,
+                    transaction.idempotency_key
+                )
+                return
 
             try:
                 response = await flutterwave.initiate_bank_transfer(
-                    bank_code=beneficiary.bank_code,
+                    bank_code=flutterwave_bank_code,
                     account_number=beneficiary.account_number,
                     amount=Decimal(str(transaction.amount)),
                     reference=transaction.idempotency_key,

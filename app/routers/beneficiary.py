@@ -8,6 +8,11 @@ from fastapi import (
     status
 )
 
+from app.services.flutterwave_bank_service import (
+    find_flutterwave_bank_code,
+    FlutterwaveBankError,
+)
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
@@ -95,13 +100,28 @@ async def create_beneficiary(
             detail=message
         ) from error
 
+    try:
+        flutterwave_bank_code = await find_flutterwave_bank_code(
+            verified_account["bank_name"]
+        )
+
+    except FlutterwaveBankError as error:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                "Unable to verify this bank with Flutterwave. "
+                "Please try again later."
+            )
+        ) from error
+
     beneficiary = Beneficiary(
         name=payload.name,
         bank_name=verified_account["bank_name"],
         account_number=verified_account["account_number"],
         account_name=verified_account["account_name"],
         bank_code=verified_account["bank_code"],
-        user_id=current_user.id
+        user_id=current_user.id,
+        flutterwave_bank_code=flutterwave_bank_code,
     )
 
     try:
@@ -168,6 +188,8 @@ def get_beneficiary(
     return format_beneficiary(beneficiary)
 
 
+
+
 @router.post("/verify-account")
 async def verify_beneficiary_account(
     account_data: AccountVerificationRequest,
@@ -211,6 +233,9 @@ async def verify_beneficiary_account(
         ),
         "account_name": account["account_name"]
     }
+
+
+
 
 
 @router.patch(
