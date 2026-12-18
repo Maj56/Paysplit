@@ -434,10 +434,29 @@ class FlutterwaveService:
                 response.raise_for_status()
 
         except httpx.HTTPStatusError as exc:
-            raise FlutterwaveError(
+            provider_message = None
+
+            try:
+                error_data = exc.response.json()
+
+                if isinstance(error_data, dict):
+                    message = error_data.get("message")
+
+                    if isinstance(message, str):
+                        provider_message = message[:250]
+
+            except ValueError:
+                pass
+
+            error_message = (
                 "Flutterwave rejected the transfer request. "
-                f"HTTP status: {exc.response.status_code}"
-            ) from exc
+                f"HTTP status: {exc.response.status_code}."
+            )
+
+            if provider_message:
+                error_message += f" Provider message: {provider_message}"
+
+            raise FlutterwaveError(error_message) from exc
 
         except httpx.RequestError as exc:
             raise FlutterwaveError(
