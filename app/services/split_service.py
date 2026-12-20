@@ -628,6 +628,32 @@ class SplitService:
                 transaction.id
             )
 
+            # Recover beneficiary details for transactions in an existing run.
+            if details is None:
+                matches = db.scalars(
+                    select(Beneficiary).where(
+                        Beneficiary.user_id == split_run.user_id,
+                        Beneficiary.account_number
+                        == transaction.destination_reference
+                    )
+                ).all()
+
+                if (
+                    len(matches) == 1
+                    and matches[0].flutterwave_bank_code
+                ):
+                    details = {
+                        "beneficiary": matches[0],
+                        "rule_name": None
+                    }
+                else:
+                    logger.warning(
+                        "Skipping transfer %s: expected exactly one "
+                        "beneficiary with a Flutterwave bank code; found %s",
+                        transaction.id,
+                        len(matches)
+                    )
+
             try:
                 await self._reconcile_transaction(
                     db=db,
