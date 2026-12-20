@@ -1,4 +1,5 @@
 
+import hashlib
 from decimal import Decimal
 from urllib.parse import quote
 
@@ -371,6 +372,20 @@ class FlutterwaveService:
         return result
 
 
+    @staticmethod
+    def build_transfer_reference(idempotency_key: str) -> str:
+        if not idempotency_key:
+            raise FlutterwaveError(
+                "A valid internal transaction reference is required."
+            )
+
+        digest = hashlib.sha256(
+            idempotency_key.encode("utf-8")
+        ).hexdigest()[:32]
+
+        return f"ps{digest}"
+
+
     async def initiate_bank_transfer(
         self,
         bank_code: str,
@@ -391,7 +406,7 @@ class FlutterwaveService:
                 "Beneficiary name is required."
             )
 
-        if not reference or len(reference) > 255:
+        if not reference or len(reference) > 64:
             raise FlutterwaveError(
                 "A valid transfer reference is required."
             )
@@ -493,7 +508,7 @@ class FlutterwaveService:
         reference: str
     ) -> dict | None:
 
-        if not reference or len(reference) > 255:
+        if not reference or len(reference) > 64:
             raise FlutterwaveError(
                 "A valid transfer reference is required."
             )

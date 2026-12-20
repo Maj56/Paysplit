@@ -61,7 +61,9 @@ class SplitService:
         transaction: Transaction
     ):
         transfer = await flutterwave.get_transfer_by_reference(
-            transaction.idempotency_key
+            flutterwave.build_transfer_reference(
+                transaction.idempotency_key
+            )
         )
 
         if transfer is not None:
@@ -305,7 +307,9 @@ class SplitService:
                     bank_code=flutterwave_bank_code,
                     account_number=beneficiary.account_number,
                     amount=Decimal(str(transaction.amount)),
-                    reference=transaction.idempotency_key,
+                    reference=flutterwave.build_transfer_reference(
+                        transaction.idempotency_key
+                    ),
                     beneficiary_name=beneficiary.account_name,
                     narration=f"PaySplit: {rule_name or 'Split payout'}"
                 )
