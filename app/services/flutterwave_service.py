@@ -7,7 +7,8 @@ import httpx
 
 from app.core.config import (
     FLUTTERWAVE_SECRET_KEY,
-    FLUTTERWAVE_BASE_URL
+    FLUTTERWAVE_BASE_URL,
+    FLUTTERWAVE_ENVIRONMENT,
 )
 
 
@@ -383,7 +384,12 @@ class FlutterwaveService:
             idempotency_key.encode("utf-8")
         ).hexdigest()[:32]
 
-        return f"ps{digest}"
+        reference = f"ps{digest}"
+
+        if FLUTTERWAVE_ENVIRONMENT == "sandbox":
+            reference += "_PMCK"
+
+        return reference
 
 
     async def initiate_bank_transfer(
