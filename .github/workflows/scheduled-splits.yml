@@ -1,0 +1,33 @@
+﻿name: PaySplit Scheduled Splits
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: paysplit-scheduled-splits
+  cancel-in-progress: false
+
+jobs:
+  execute-due-splits:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Execute due scheduled deposits
+        env:
+          RUNNER_SECRET: ${{ secrets.SCHEDULE_RUNNER_SECRET }}
+        run: |
+          if [ -z "$RUNNER_SECRET" ]; then
+            echo "SCHEDULE_RUNNER_SECRET is not configured."
+            exit 1
+          fi
+
+          curl --fail-with-body --silent --show-error \
+            --max-time 240 \
+            --request POST \
+            "https://paysplit-nm85.onrender.com/api/v1/internal/scheduler/run" \
+            --header "X-Schedule-Runner-Secret: ${RUNNER_SECRET}"
