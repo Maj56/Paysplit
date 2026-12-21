@@ -10,6 +10,8 @@ from app.routers.split_rules import router as split_rules_router
 from app.routers.kyc import router as kyc_router
 from app.routers.payments import router as payments_router
 from app.routers.transactions import router as transactions_router
+from app.routers.pay_schedule import router as pay_schedule_router
+from app.routers import schedule_runner
 
 app = FastAPI(
     title="PaySplit API",
@@ -42,7 +44,8 @@ app.include_router(banks_router)
 app.include_router(split_rules_router)
 app.include_router(payments_router)
 app.include_router(transactions_router)
-
+app.include_router(pay_schedule_router)
+app.include_router(schedule_runner.router, prefix="/api/v1")
 
 @app.get("/")
 def root():

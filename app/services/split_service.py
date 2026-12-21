@@ -1,10 +1,13 @@
 
 import logging
 import uuid
+import calendar
 
 from decimal import Decimal, ROUND_DOWN
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import select, or_
 from sqlalchemy.orm import Session
 
 from app.models.split_run import SplitRun
@@ -13,6 +16,8 @@ from app.models.split_rules import SplitRule
 from app.models.beneficiary import Beneficiary
 from app.models.wallet import Wallet
 from app.models.ledger_account import LedgerAccount
+from app.models.pay_schedule import PaySchedule
+from app.models.scheduled_deposit import ScheduledDeposit
 
 from app.services.flutterwave_service import (
     FlutterwaveService,
@@ -26,6 +31,9 @@ from app.services.ledger_service import (
 
 
 logger = logging.getLogger(__name__)
+
+SCHEDULED_DEPOSIT_LEASE = timedelta(minutes=10)
+SCHEDULED_DEPOSIT_BATCH_SIZE = 50
 
 
 class SplitServiceError(Exception):
@@ -819,3 +827,368 @@ class SplitService:
             "pending": pending,
             "errors": errors
         }
+
+
+
+    @staticmethod
+    def _scheduled_utc_now():
+        return datetime.now(timezone.utc)
+
+    @staticmethod
+    def _scheduled_as_utc(value):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+    @staticmethod
+    def _next_month(year, month):
+        if month == 12:
+            return year + 1, 1
+        return year, month + 1
+
+    @classmethod
+    def _calculate_next_schedule_execution(cls, schedule, after):
+        zone = ZoneInfo(schedule.timezone)
+        local_after = cls._scheduled_as_utc(after).astimezone(zone)
+
+        execution_time = schedule.execution_time
+        if isinstance(execution_time, str):
+            execution_time = time.fromisoformat(execution_time)
+
+        if schedule.frequency == "daily":
+            candidate_date = local_after.date()
+            candidate = datetime.combine(
+                candidate_date, execution_time, tzinfo=zone
+            )
+
+            if candidate <= local_after:
+                candidate_date += timedelta(days=1)
+                candidate = datetime.combine(
+                    candidate_date, execution_time, tzinfo=zone
+                )
+
+        elif schedule.frequency == "weekly":
+            days_ahead = (
+                schedule.weekday - local_after.weekday()
+            ) % 7
+
+            candidate_date = local_after.date() + timedelta(
+                days=days_ahead
+            )
+
+            candidate = datetime.combine(
+                candidate_date, execution_time, tzinfo=zone
+            )
+
+            if candidate <= local_after:
+                candidate_date += timedelta(days=7)
+                candidate = datetime.combine(
+                    candidate_date, execution_time, tzinfo=zone
+                )
+
+        elif schedule.frequency == "monthly":
+            year = local_after.year
+            month = local_after.month
+
+            while True:
+                day = min(
+                    schedule.day_of_month,
+                    calendar.monthrange(year, month)[1]
+                )
+
+                candidate = datetime.combine(
+                    date(year, month, day),
+                    execution_time,
+                    tzinfo=zone
+                )
+
+                if candidate > local_after:
+                    break
+
+                year, month = cls._next_month(year, month)
+
+        elif schedule.frequency == "yearly":
+            year = local_after.year
+
+            while True:
+                day = min(
+                    schedule.day_of_month,
+                    calendar.monthrange(
+                        year, schedule.month_of_year
+                    )[1]
+                )
+
+                candidate = datetime.combine(
+                    date(year, schedule.month_of_year, day),
+                    execution_time,
+                    tzinfo=zone
+                )
+
+                if candidate > local_after:
+                    break
+
+                year += 1
+
+        else:
+            raise SplitServiceError(
+                "Unsupported scheduled splitting frequency."
+            )
+
+        return candidate.astimezone(timezone.utc)
+
+    def _claim_due_scheduled_deposits(
+        self,
+        db: Session,
+        now: datetime,
+        batch_size: int = SCHEDULED_DEPOSIT_BATCH_SIZE
+    ):
+        stale_before = now - SCHEDULED_DEPOSIT_LEASE
+
+        rows = db.scalars(
+            select(ScheduledDeposit)
+            .where(
+                or_(
+                    (
+                        (ScheduledDeposit.status == "pending")
+                        & (ScheduledDeposit.scheduled_for <= now)
+                    ),
+                    (
+                        (ScheduledDeposit.status == "processing")
+                        & (
+                            (ScheduledDeposit.processing_started_at <= stale_before)
+                            | (
+                                ScheduledDeposit.processing_started_at.is_(None)
+                            )
+                        )
+                    )
+                )
+            )
+            .order_by(
+                ScheduledDeposit.scheduled_for.asc(),
+                ScheduledDeposit.created_at.asc()
+            )
+            .limit(batch_size)
+            .with_for_update(skip_locked=True)
+        ).all()
+
+        claimed_ids = []
+
+        for row in rows:
+            row.status = "processing"
+            row.processing_started_at = now
+            row.error_message = None
+            claimed_ids.append(row.id)
+
+        if claimed_ids:
+            db.commit()
+
+        return claimed_ids
+
+    async def _execute_scheduled_deposit(
+        self,
+        db: Session,
+        scheduled_deposit_id: uuid.UUID
+    ):
+        row = db.scalar(
+            select(ScheduledDeposit)
+            .where(ScheduledDeposit.id == scheduled_deposit_id)
+            .with_for_update()
+        )
+
+        if row is None:
+            db.rollback()
+            return "missing"
+
+        deposit_id = row.deposit_id
+        user_id = row.user_id
+        amount = Decimal(str(row.amount))
+
+        try:
+            result = await self.execute_split(
+                db=db,
+                user_id=user_id,
+                source_reference=f"deposit_{deposit_id.hex}",
+                total_amount=amount
+            )
+
+            # execute_split commits its own work. Reload the queue row.
+            row = db.scalar(
+                select(ScheduledDeposit)
+                .where(ScheduledDeposit.id == scheduled_deposit_id)
+                .with_for_update()
+            )
+
+            if row is None:
+                db.rollback()
+                return "missing"
+
+            split_run_id = result.get("split_run_id")
+
+            if split_run_id:
+                row.split_run_id = uuid.UUID(str(split_run_id))
+
+            split_status = result.get("status")
+
+            if split_status == "completed":
+                row.status = "completed"
+                row.processed_at = self._scheduled_utc_now()
+                row.processing_started_at = None
+                row.error_message = None
+
+            elif split_status == "failed":
+                row.status = "failed"
+                row.processed_at = self._scheduled_utc_now()
+                row.processing_started_at = None
+                row.error_message = "Split execution failed."
+
+            else:
+                row.status = "processing"
+                row.processing_started_at = self._scheduled_utc_now()
+
+            db.commit()
+            return row.status
+
+        except Exception as exc:
+            db.rollback()
+
+            logger.exception(
+                "Scheduled deposit execution failed: %s",
+                scheduled_deposit_id
+            )
+
+            row = db.scalar(
+                select(ScheduledDeposit)
+                .where(ScheduledDeposit.id == scheduled_deposit_id)
+                .with_for_update()
+            )
+
+            if row is not None:
+                row.status = "pending"
+                row.processing_started_at = None
+                row.error_message = str(exc)[:1000]
+                db.commit()
+
+            return "error"
+
+    def _sync_scheduled_deposit_statuses(self, db: Session):
+        rows = db.execute(
+            select(ScheduledDeposit, SplitRun)
+            .join(
+                SplitRun,
+                ScheduledDeposit.split_run_id == SplitRun.id
+            )
+            .where(ScheduledDeposit.status == "processing")
+        ).all()
+
+        updated = 0
+
+        for scheduled_deposit, split_run in rows:
+            if split_run.status == "completed":
+                scheduled_deposit.status = "completed"
+                scheduled_deposit.processed_at = (
+                    self._scheduled_utc_now()
+                )
+                scheduled_deposit.processing_started_at = None
+                scheduled_deposit.error_message = None
+                updated += 1
+
+            elif split_run.status == "failed":
+                scheduled_deposit.status = "failed"
+                scheduled_deposit.processed_at = (
+                    self._scheduled_utc_now()
+                )
+                scheduled_deposit.processing_started_at = None
+                scheduled_deposit.error_message = (
+                    "Split execution failed."
+                )
+                updated += 1
+
+        if updated:
+            db.commit()
+
+        return updated
+
+    def _advance_due_pay_schedules(self, db: Session, now):
+        schedules = db.scalars(
+            select(PaySchedule)
+            .where(
+                PaySchedule.mode == "scheduled",
+                PaySchedule.is_active.is_(True),
+                PaySchedule.next_execution_at <= now
+            )
+            .with_for_update(skip_locked=True)
+        ).all()
+
+        advanced = 0
+
+        for schedule in schedules:
+            previous_execution = schedule.next_execution_at
+
+            schedule.last_execution_at = previous_execution
+
+            schedule.next_execution_at = (
+                self._calculate_next_schedule_execution(
+                    schedule,
+                    now
+                )
+            )
+
+            advanced += 1
+
+        if advanced:
+            db.commit()
+
+        return advanced
+
+    async def execute_due_scheduled_deposits(
+        self,
+        db: Session,
+        batch_size: int = SCHEDULED_DEPOSIT_BATCH_SIZE,
+        now: datetime | None = None
+    ):
+        """
+        Execute deposits whose scheduled execution time has arrived.
+
+        Every deposit is passed separately to execute_split().
+        Existing split runs are reused through their unique source reference.
+        """
+
+        now = self._scheduled_as_utc(
+            now or self._scheduled_utc_now()
+        )
+
+        synced = self._sync_scheduled_deposit_statuses(db)
+
+        claimed_ids = self._claim_due_scheduled_deposits(
+            db=db,
+            now=now,
+            batch_size=batch_size
+        )
+
+        counts = {
+            "claimed": len(claimed_ids),
+            "completed": 0,
+            "processing": 0,
+            "failed": 0,
+            "errors": 0,
+            "missing": 0
+        }
+
+        for scheduled_deposit_id in claimed_ids:
+            status = await self._execute_scheduled_deposit(
+                db,
+                scheduled_deposit_id
+            )
+
+            if status in counts:
+                counts[status] += 1
+            else:
+                counts["errors"] += 1
+
+        counts["synced"] = synced
+
+        counts["schedules_advanced"] = (
+            self._advance_due_pay_schedules(db, now)
+        )
+
+        return counts

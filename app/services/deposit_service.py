@@ -13,6 +13,9 @@ from app.models.deposit import Deposit
 from app.models.dedicated_account import DedicatedAccount
 from app.models.wallet import Wallet
 from app.models.ledger_account import LedgerAccount
+from app.models.pay_schedule import PaySchedule
+from app.models.scheduled_deposit import ScheduledDeposit
+
 
 from app.services.flutterwave_service import (
     FlutterwaveService,
@@ -675,35 +678,124 @@ class DepositService:
 
             raise
 
+
         # ------------------------------------------------------
-        # AUTOMATIC MONEY SPLITTING
+        # DEPOSIT SPLITTING MODE
         # ------------------------------------------------------
 
-        # The deposit has already been committed.
-        # A split failure must never reverse the deposit.
+        # The deposit and wallet credit have already been committed.
+        # Nothing in this section should reverse that credit.
 
         try:
-
-            split_result = await SplitService().execute_split(
-                db=db,
-                user_id=user_id,
-                source_reference=f"deposit_{deposit_id.hex}",
-                total_amount=amount
+            schedule = db.scalar(
+                select(PaySchedule)
+                .where(PaySchedule.user_id == user_id)
+                .with_for_update()
             )
+
+            # Preserve existing behaviour for users without
+            # a schedule or users who selected immediate mode.
+            if schedule is None or schedule.mode == "immediate":
+
+                split_result = await SplitService().execute_split(
+                    db=db,
+                    user_id=user_id,
+                    source_reference=f"deposit_{deposit_id.hex}",
+                    total_amount=amount
+                )
+
+            elif schedule.mode == "manual":
+
+                split_result = {
+                    "status": "manual",
+                    "message": (
+                        "Deposit credited. Automatic splitting "
+                        "is disabled for manual mode."
+                    )
+                }
+
+            elif schedule.mode == "scheduled":
+
+                if (
+                    not schedule.is_active
+                    or schedule.next_execution_at is None
+                ):
+                    raise DepositServiceError(
+                        "Scheduled splitting is not ready. "
+                        "Please update the pay schedule."
+                    )
+
+                # Each verified deposit gets its own queue record.
+                # Existing deposits are never merged together.
+                queued_deposit = db.scalar(
+                    select(ScheduledDeposit).where(
+                        ScheduledDeposit.deposit_id == deposit_id
+                    )
+                )
+
+                if queued_deposit is None:
+
+                    queued_deposit = ScheduledDeposit(
+                        user_id=user_id,
+                        schedule_id=schedule.id,
+                        deposit_id=deposit_id,
+                        amount=amount,
+                        currency="NGN",
+                        status="pending",
+                        scheduled_for=schedule.next_execution_at,
+                    )
+
+                    db.add(queued_deposit)
+
+                    try:
+                        db.commit()
+                        db.refresh(queued_deposit)
+
+                    except IntegrityError:
+                        db.rollback()
+
+                        # A concurrent request may have queued
+                        # this same deposit already.
+                        queued_deposit = db.scalar(
+                            select(ScheduledDeposit).where(
+                                ScheduledDeposit.deposit_id == deposit_id
+                            )
+                        )
+
+                        if queued_deposit is None:
+                            raise
+
+                split_result = {
+                    "status": "scheduled",
+                    "message": (
+                        "Deposit credited and queued for scheduled splitting."
+                    ),
+                    "scheduled_deposit_id": str(queued_deposit.id),
+                    "scheduled_for": (
+                        queued_deposit.scheduled_for.isoformat()
+                    ),
+                    "queue_status": queued_deposit.status,
+                }
+
+            else:
+                raise DepositServiceError(
+                    "Unsupported pay schedule mode."
+                )
 
         except Exception:
 
             db.rollback()
 
             logger.exception(
-                "Deposit %s was credited, but automatic split execution failed.",
+                "Deposit %s was credited, but its splitting "
+                "operation requires attention.",
                 deposit_id
             )
 
             split_result = {
                 "status": "retry_required",
                 "message": (
-                    "Deposit credited. Split execution requires reconciliation."
+                    "Deposit credited. Split processing requires attention."
                 )
             }
 
@@ -715,3 +807,4 @@ class DepositService:
             "currency": "NGN",
             "split": split_result
         }
+

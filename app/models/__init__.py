@@ -14,3 +14,5 @@ from app.models.email_verification import EmailVerification
 from app.models.kyc_record import KYCRecord
 from app.models.dedicated_account import DedicatedAccount
 from app.models.deposit import Deposit
+from app.models.pay_schedule import PaySchedule
+from app.models.scheduled_deposit import ScheduledDeposit
