@@ -1,0 +1,17 @@
+﻿name: PaySplit Scheduler Diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-render:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Render health
+        run: |
+          curl --fail-with-body --silent --show-error \
+            --max-time 30 \
+            "https://paysplit-nm85.onrender.com/health"
