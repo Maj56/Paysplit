@@ -5,12 +5,7 @@ from fastapi import (
     APIRouter,
     Depends,
     HTTPException,
-    status
-)
-
-from app.services.flutterwave_bank_service import (
-    find_flutterwave_bank_code,
-    FlutterwaveBankError,
+    status,
 )
 
 from sqlalchemy import select
@@ -26,18 +21,18 @@ from app.schemas.beneficiary import (
     BeneficiaryCreate,
     BeneficiaryUpdate,
     BeneficiaryResponse,
-    AccountVerificationRequest
+    AccountVerificationRequest,
 )
 
-from app.services.bank_service import (
-    resolve_bank_account,
-    PaystackAPIError
+from app.services.flutterwave_bank_service import (
+    resolve_flutterwave_bank_account,
+    FlutterwaveBankError,
 )
 
 
 router = APIRouter(
     prefix="/api/v1/beneficiaries",
-    tags=["Beneficiaries"]
+    tags=["Beneficiaries"],
 )
 
 
@@ -45,7 +40,10 @@ def require_verified_kyc(current_user: User):
     if current_user.kyc_status != "verified":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Complete and pass BVN or NIN verification before using beneficiary services."
+            detail=(
+                "Complete and pass BVN or NIN verification "
+                "before using beneficiary services."
+            ),
         )
 
 
@@ -58,68 +56,42 @@ def format_beneficiary(beneficiary: Beneficiary) -> dict:
             "*" * 6 + beneficiary.account_number[-4:]
         ),
         "account_name": beneficiary.account_name,
-        "created_at": beneficiary.created_at
+        "created_at": beneficiary.created_at,
     }
 
 
 @router.post(
     "",
     response_model=BeneficiaryResponse,
-    status_code=status.HTTP_201_CREATED
+    status_code=status.HTTP_201_CREATED,
 )
 async def create_beneficiary(
     payload: BeneficiaryCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
     require_verified_kyc(current_user)
 
     try:
-        verified_account = await resolve_bank_account(
+        verified_account = await resolve_flutterwave_bank_account(
             bank_name=payload.bank_name,
-            account_number=payload.account_number
-        )
-
-    except ValueError as error:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(error)
-        ) from error
-
-    except PaystackAPIError as error:
-        message = str(error)
-
-        if "limit exceeded" in message.lower():
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=message
-            ) from error
-
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=message
-        ) from error
-
-    try:
-        flutterwave_bank_code = await find_flutterwave_bank_code(
-            verified_account["bank_name"]
+            account_number=payload.account_number,
         )
 
     except FlutterwaveBankError as error:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=(
-                "Unable to verify this bank with Flutterwave. "
-                "Please try again later."
-            )
+            detail=str(error),
         ) from error
+
+    flutterwave_bank_code = verified_account["bank_code"]
 
     beneficiary = Beneficiary(
         name=payload.name,
         bank_name=verified_account["bank_name"],
         account_number=verified_account["account_number"],
         account_name=verified_account["account_name"],
-        bank_code=verified_account["bank_code"],
+        bank_code=flutterwave_bank_code,
         user_id=current_user.id,
         flutterwave_bank_code=flutterwave_bank_code,
     )
@@ -133,7 +105,7 @@ async def create_beneficiary(
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Unable to save beneficiary"
+            detail="Unable to save beneficiary",
         ) from error
 
     return format_beneficiary(beneficiary)
@@ -141,11 +113,11 @@ async def create_beneficiary(
 
 @router.get(
     "",
-    response_model=list[BeneficiaryResponse]
+    response_model=list[BeneficiaryResponse],
 )
 def get_my_beneficiaries(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
     require_verified_kyc(current_user)
 
@@ -163,18 +135,18 @@ def get_my_beneficiaries(
 
 @router.get(
     "/{beneficiary_id}",
-    response_model=BeneficiaryResponse
+    response_model=BeneficiaryResponse,
 )
 def get_beneficiary(
     beneficiary_id: UUID,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
     require_verified_kyc(current_user)
 
     statement = select(Beneficiary).where(
         Beneficiary.id == beneficiary_id,
-        Beneficiary.user_id == current_user.id
+        Beneficiary.user_id == current_user.id,
     )
 
     beneficiary = db.scalar(statement)
@@ -182,45 +154,29 @@ def get_beneficiary(
     if beneficiary is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Beneficiary not found"
+            detail="Beneficiary not found",
         )
 
     return format_beneficiary(beneficiary)
 
 
-
-
 @router.post("/verify-account")
 async def verify_beneficiary_account(
     account_data: AccountVerificationRequest,
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
     require_verified_kyc(current_user)
 
     try:
-        account = await resolve_bank_account(
+        account = await resolve_flutterwave_bank_account(
             bank_name=account_data.bank_name,
-            account_number=account_data.account_number
+            account_number=account_data.account_number,
         )
 
-    except ValueError as error:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(error)
-        ) from error
-
-    except PaystackAPIError as error:
-        message = str(error)
-
-        if "limit exceeded" in message.lower():
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=message
-            ) from error
-
+    except FlutterwaveBankError as error:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=message
+            detail=str(error),
         ) from error
 
     account_number = account["account_number"]
@@ -231,28 +187,25 @@ async def verify_beneficiary_account(
         "account_number_masked": (
             "*" * 6 + account_number[-4:]
         ),
-        "account_name": account["account_name"]
+        "account_name": account["account_name"],
     }
-
-
-
 
 
 @router.patch(
     "/{beneficiary_id}",
-    response_model=BeneficiaryResponse
+    response_model=BeneficiaryResponse,
 )
 def update_beneficiary(
     beneficiary_id: UUID,
     payload: BeneficiaryUpdate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
     require_verified_kyc(current_user)
 
     statement = select(Beneficiary).where(
         Beneficiary.id == beneficiary_id,
-        Beneficiary.user_id == current_user.id
+        Beneficiary.user_id == current_user.id,
     )
 
     beneficiary = db.scalar(statement)
@@ -260,7 +213,7 @@ def update_beneficiary(
     if beneficiary is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Beneficiary not found"
+            detail="Beneficiary not found",
         )
 
     update_data = payload.model_dump(exclude_unset=True)
@@ -268,7 +221,7 @@ def update_beneficiary(
     if not update_data or update_data.get("name") is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Provide a valid beneficiary name to update"
+            detail="Provide a valid beneficiary name to update",
         )
 
     for field, value in update_data.items():
@@ -282,7 +235,7 @@ def update_beneficiary(
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Unable to update beneficiary"
+            detail="Unable to update beneficiary",
         ) from error
 
     return format_beneficiary(beneficiary)
@@ -290,18 +243,18 @@ def update_beneficiary(
 
 @router.delete(
     "/{beneficiary_id}",
-    status_code=status.HTTP_204_NO_CONTENT
+    status_code=status.HTTP_204_NO_CONTENT,
 )
 def delete_beneficiary(
     beneficiary_id: UUID,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
     require_verified_kyc(current_user)
 
     statement = select(Beneficiary).where(
         Beneficiary.id == beneficiary_id,
-        Beneficiary.user_id == current_user.id
+        Beneficiary.user_id == current_user.id,
     )
 
     beneficiary = db.scalar(statement)
@@ -309,7 +262,7 @@ def delete_beneficiary(
     if beneficiary is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Beneficiary not found"
+            detail="Beneficiary not found",
         )
 
     try:
@@ -324,7 +277,7 @@ def delete_beneficiary(
             detail=(
                 "This beneficiary is being used by another "
                 "financial record and cannot be deleted"
-            )
+            ),
         ) from error
 
     return None
