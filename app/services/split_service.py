@@ -775,10 +775,11 @@ class SplitService:
     async def reconcile_pending_transfers(
         self,
         db: Session,
-        user_id: uuid.UUID
+        user_id: uuid.UUID,
+        created_after=None
     ) -> dict:
 
-        transaction_ids = db.scalars(
+        query = (
             select(Transaction.id)
             .join(
                 SplitRun,
@@ -788,9 +789,28 @@ class SplitService:
                 SplitRun.user_id == user_id,
                 Transaction.reservation_status == "reserved"
             )
+        )
+
+        # Protect historical pending transactions.
+        if created_after is not None:
+            query = query.where(
+                Transaction.created_at >= created_after
+            )
+
+        transaction_ids = db.scalars(
+            query
             .order_by(Transaction.created_at.asc())
             .limit(100)
         ).all()
+
+        split_run_ids = (
+            db.scalars(
+                select(Transaction.split_run_id)
+                .where(Transaction.id.in_(transaction_ids))
+                .distinct()
+            ).all()
+            if transaction_ids else []
+        )
 
         flutterwave = FlutterwaveService()
 
@@ -813,7 +833,7 @@ class SplitService:
                 errors += 1
 
                 logger.exception(
-                    "Pending transfer reconciliation failed: %s",
+                    "Automatic payout reconciliation failed: %s",
                     transaction_id
                 )
 
@@ -841,6 +861,30 @@ class SplitService:
             elif transaction.reservation_status == "reserved":
                 pending += 1
 
+        # Keep the split-run status synchronized.
+        for run_id in split_run_ids:
+            split_run = db.get(SplitRun, run_id)
+
+            if split_run is None:
+                continue
+
+            statuses = db.scalars(
+                select(Transaction.status).where(
+                    Transaction.split_run_id == run_id
+                )
+            ).all()
+
+            if "pending" in statuses:
+                split_run.status = "processing"
+
+            elif "failed" in statuses:
+                split_run.status = "failed"
+
+            else:
+                split_run.status = "completed"
+
+        db.commit()
+
         return {
             "checked": checked,
             "settled": settled,
@@ -848,9 +892,6 @@ class SplitService:
             "pending": pending,
             "errors": errors
         }
-
-
-
     @staticmethod
     def _scheduled_utc_now():
         return datetime.now(timezone.utc)
