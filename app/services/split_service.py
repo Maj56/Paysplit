@@ -257,6 +257,7 @@ class SplitService:
 
         db.commit()
 
+
     async def _reconcile_transaction(
         self,
         db: Session,
@@ -267,9 +268,12 @@ class SplitService:
         rule_name: str | None = None
     ):
 
-        transaction = db.get(
-            Transaction,
-            transaction_id
+        # Lock the payout so concurrent executions cannot submit it twice.
+        transaction = db.scalar(
+            select(Transaction)
+            .where(Transaction.id == transaction_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
 
         if transaction is None:
@@ -277,21 +281,25 @@ class SplitService:
                 "Transaction not found."
             )
 
-        if transaction.reservation_status == "settled":
-            return
-
-        if transaction.reservation_status == "released":
+        if transaction.reservation_status in ("settled", "released"):
             return
 
         if transaction.reservation_status != "reserved":
             return
 
+        # Always look for an existing Flutterwave transfer first.
         transfer = await self._find_transfer(
             flutterwave,
             transaction
         )
 
-        if transfer is None and submit_new_transfer:
+        # Only a transaction that has never been submitted may initiate
+        # a new transfer.
+        if (
+            transfer is None
+            and submit_new_transfer
+            and not transaction.transfer_submission_attempted
+        ):
 
             if beneficiary is None:
                 logger.warning(
@@ -299,6 +307,7 @@ class SplitService:
                     transaction.idempotency_key
                 )
                 return
+
             flutterwave_bank_code = beneficiary.flutterwave_bank_code
 
             if not flutterwave_bank_code:
@@ -309,6 +318,11 @@ class SplitService:
                     transaction.idempotency_key
                 )
                 return
+
+            # Persist the attempt BEFORE contacting Flutterwave.
+            # A later execution must reconcile, not submit again.
+            transaction.transfer_submission_attempted = True
+            db.commit()
 
             try:
                 response = await flutterwave.initiate_bank_transfer(
@@ -331,11 +345,10 @@ class SplitService:
                     transfer_id = response.get("id")
 
                     if transfer_id is not None:
-                        transaction.provider_reference = str(
-                            transfer_id
-                        )
+                        transaction.provider_reference = str(transfer_id)
                         db.commit()
 
+                # Confirm the transfer using its stable reference.
                 transfer = await self._find_transfer(
                     flutterwave,
                     transaction
@@ -349,11 +362,20 @@ class SplitService:
                     transaction.idempotency_key
                 )
 
+                # Do not reset the attempt flag.
                 # Do not submit again when the outcome is uncertain.
                 transfer = await self._find_transfer(
                     flutterwave,
                     transaction
                 )
+
+        elif transfer is None and transaction.transfer_submission_attempted:
+            logger.warning(
+                "Transfer submission was already attempted. "
+                "Waiting for reconciliation; no duplicate submission: %s",
+                transaction.idempotency_key
+            )
+            return
 
         if transfer is None:
             logger.warning(
@@ -362,9 +384,7 @@ class SplitService:
             )
             return
 
-        transfer_status = self._get_transfer_status(
-            transfer
-        )
+        transfer_status = self._get_transfer_status(transfer)
 
         if transfer_status in (
             "SUCCESSFUL",
@@ -391,6 +411,7 @@ class SplitService:
                 transaction.idempotency_key,
                 transfer_status
             )
+
 
     async def execute_split(
         self,

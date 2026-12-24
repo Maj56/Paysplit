@@ -4,6 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -101,6 +102,13 @@ class Transaction(Base):
         String(20),
         default="not_reserved",
         server_default="not_reserved",
+        nullable=False
+    )
+
+    transfer_submission_attempted: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default="false",
         nullable=False
     )
 

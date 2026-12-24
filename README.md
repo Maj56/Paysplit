@@ -404,14 +404,39 @@ Once the application is running:
 - ReDoc: `http://127.0.0.1:8000/redoc`
 
 These interfaces allow developers to explore endpoints, inspect request and response schemas, and test API operations.
-
 ## Deployment
 
-PaySplit is configured for deployment on Render.
+PaySplit is deployed on Render.
 
-The application uses Uvicorn as its ASGI server and environment variables for deployment-specific configuration.
+The application uses PostgreSQL for persistent storage and Uvicorn
+as its ASGI server.
 
-Typical startup command:
+### Render Configuration
 
-```bash
-uvicorn app.main:app --
+Build Command:
+
+pip install -r requirements.txt
+
+Start Command:
+
+alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT
+
+### Environment Configuration
+
+Configure all required environment variables in Render.
+
+Use sandbox credentials for Flutterwave and the KYC provider.
+Never expose API keys, database credentials, or other secrets
+in the repository.
+
+### Health Check
+
+The deployed API health endpoint is:
+
+https://paysplit-nm85.onrender.com/health
+
+### API Documentation
+
+- Swagger UI: /docs
+- ReDoc: /redoc
+- OpenAPI specification: /openapi.json

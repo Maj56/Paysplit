@@ -1,4 +1,3 @@
-
 from datetime import datetime
 from uuid import UUID
 
@@ -18,7 +17,6 @@ class AuthBaseSchema(BaseModel):
 
 class RegisterRequest(AuthBaseSchema):
     email: EmailStr
-
     password: str = Field(
         min_length=8,
         max_length=128
@@ -34,7 +32,6 @@ class RegisterResponse(AuthBaseSchema):
 
 class EmailOTPVerifyRequest(AuthBaseSchema):
     email: EmailStr
-
     otp: str = Field(
         min_length=6,
         max_length=6,
@@ -48,6 +45,25 @@ class EmailOTPResendRequest(AuthBaseSchema):
 
 class EmailOTPResponse(AuthBaseSchema):
     message: str
+
+
+class PasswordResetRequest(AuthBaseSchema):
+    email: EmailStr
+
+
+class PasswordResetConfirmRequest(AuthBaseSchema):
+    email: EmailStr
+
+    otp: str = Field(
+        min_length=6,
+        max_length=6,
+        pattern=r"^[0-9]{6}$"
+    )
+
+    new_password: str = Field(
+        min_length=8,
+        max_length=128
+    )
 
 
 class UserResponse(AuthBaseSchema):
@@ -67,7 +83,6 @@ class UserResponse(AuthBaseSchema):
 
 class LoginRequest(AuthBaseSchema):
     email: EmailStr
-
     password: str = Field(
         min_length=8,
         max_length=128

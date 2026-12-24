@@ -16,11 +16,7 @@ from app.models.ledger_account import LedgerAccount
 from app.models.pay_schedule import PaySchedule
 from app.models.scheduled_deposit import ScheduledDeposit
 
-
-from app.services.flutterwave_service import (
-    FlutterwaveService,
-    FlutterwaveError
-)
+from app.services.flutterwave_service import FlutterwaveService
 
 from app.services.ledger_service import (
     LedgerService,
@@ -40,8 +36,6 @@ class DepositServiceError(Exception):
 class DepositService:
 
     CLEARING_ACCOUNT_NAME = "Flutterwave Collection Clearing"
-
-    TEMPORARY_REFERENCE_PREFIX = "paysplit_tmp_"
     PERMANENT_REFERENCE_PREFIX = "paysplit_"
 
     @staticmethod
@@ -96,55 +90,6 @@ class DepositService:
             raise DepositServiceError(
                 "Invalid PaySplit account reference."
             ) from exc
-
-    @staticmethod
-    def identify_payment_type(tx_ref: str) -> bool:
-        """
-        Returns True for temporary deposits.
-        Returns False for permanent virtual-account deposits.
-        Rejects unknown or malformed references.
-        """
-
-        if not isinstance(tx_ref, str):
-            raise DepositServiceError(
-                "Invalid PaySplit transaction reference."
-            )
-
-        temporary_prefix = (
-            DepositService.TEMPORARY_REFERENCE_PREFIX
-        )
-
-        permanent_prefix = (
-            DepositService.PERMANENT_REFERENCE_PREFIX
-        )
-
-        if tx_ref.startswith(temporary_prefix):
-
-            identifier = tx_ref[len(temporary_prefix):]
-
-            if (
-                len(identifier) != 32
-                or any(
-                    character not in "0123456789abcdef"
-                    for character in identifier
-                )
-            ):
-                raise DepositServiceError(
-                    "Invalid temporary deposit reference."
-                )
-
-            return True
-
-        if tx_ref.startswith(permanent_prefix):
-
-            # This also validates the permanent UUID reference.
-            DepositService.get_account_id(tx_ref)
-
-            return False
-
-        raise DepositServiceError(
-            "Unrecognized PaySplit payment reference."
-        )
 
     @staticmethod
     def get_or_create_clearing_account(
@@ -232,122 +177,6 @@ class DepositService:
 
         return account
 
-    async def create_temporary_deposit(
-        self,
-        db: Session,
-        user_id: uuid.UUID,
-        amount: Decimal,
-        email: str,
-        fullname: str | None = None,
-        phone_number: str | None = None
-    ) -> dict:
-
-        try:
-            amount = Decimal(str(amount))
-
-        except (InvalidOperation, TypeError, ValueError) as exc:
-            raise DepositServiceError(
-                "Invalid deposit amount."
-            ) from exc
-
-        if not amount.is_finite() or amount <= 0:
-            raise DepositServiceError(
-                "Deposit amount must be greater than zero."
-            )
-
-        if amount != amount.to_integral_value():
-            raise DepositServiceError(
-                "Bank transfer deposits must use whole-naira amounts."
-            )
-
-        if not email:
-            raise DepositServiceError(
-                "Customer email is required."
-            )
-
-        # Check that the user can receive the deposit
-        # before requesting a temporary bank account.
-        wallet = db.scalar(
-            select(Wallet).where(
-                Wallet.user_id == user_id,
-                Wallet.is_main.is_(True),
-                Wallet.currency == "NGN"
-            )
-        )
-
-        if wallet is None:
-            raise DepositServiceError(
-                "You must have a main NGN wallet before depositing."
-            )
-
-        payment_reference = (
-            f"{self.TEMPORARY_REFERENCE_PREFIX}"
-            f"{uuid.uuid4().hex}"
-        )
-
-        deposit = Deposit(
-            user_id=user_id,
-            dedicated_account_id=None,
-            provider="flutterwave",
-            provider_transaction_id=None,
-            provider_reference=None,
-            payment_reference=payment_reference,
-            amount=amount,
-            currency="NGN",
-            status="pending"
-        )
-
-        try:
-            db.add(deposit)
-            db.commit()
-
-        except IntegrityError as exc:
-            db.rollback()
-
-            raise DepositServiceError(
-                "Unable to create the temporary deposit."
-            ) from exc
-
-        try:
-
-            flutterwave = FlutterwaveService()
-
-            result = await flutterwave.create_bank_transfer_charge(
-                amount=int(amount),
-                email=email,
-                tx_ref=payment_reference,
-                fullname=fullname,
-                phone_number=phone_number
-            )
-
-            authorization = result["meta"]["authorization"]
-
-            return {
-                "status": "pending",
-                "payment_reference": payment_reference,
-                "amount": str(amount),
-                "currency": "NGN",
-                "account_number": authorization["transfer_account"],
-                "bank_name": authorization["transfer_bank"],
-                "message": (
-                    "Transfer to the account provided to complete your deposit."
-                )
-            }
-
-        except FlutterwaveError:
-            logger.exception(
-                "Flutterwave temporary deposit request failed for user %s.",
-                user_id
-            )
-            raise
-
-        except Exception:
-            logger.exception(
-                "Unexpected temporary deposit error for user %s.",
-                user_id
-            )
-            raise
-
     async def process_payment(
         self,
         db: Session,
@@ -360,10 +189,9 @@ class DepositService:
                 "Transaction reference is missing."
             )
 
-        # Determine payment type before processing.
-        is_temporary = self.identify_payment_type(
-            webhook_tx_ref
-        )
+        # Only permanent PaySplit dedicated-account references
+        # are accepted.
+        account_id = self.get_account_id(webhook_tx_ref)
 
         flutterwave = FlutterwaveService()
 
@@ -422,81 +250,30 @@ class DepositService:
         try:
 
             # --------------------------------------------------
-            # TEMPORARY BANK TRANSFER
+            # IDENTIFY THE PERMANENT DEDICATED ACCOUNT
             # --------------------------------------------------
 
-            if is_temporary:
+            account = db.scalar(
+                select(DedicatedAccount)
+                .where(
+                    DedicatedAccount.id == account_id,
+                    DedicatedAccount.provider == "flutterwave",
+                    DedicatedAccount.status == "active"
+                )
+                .with_for_update()
+            )
 
-                deposit = db.scalar(
-                    select(Deposit)
-                    .where(
-                        Deposit.payment_reference == webhook_tx_ref,
-                        Deposit.provider == "flutterwave"
-                    )
-                    .with_for_update()
+            if account is None:
+                raise DepositServiceError(
+                    "No active PaySplit account matches this payment."
                 )
 
-                if deposit is None:
-                    raise DepositServiceError(
-                        "No pending deposit matches this payment reference."
-                    )
-
-                if deposit.status != "pending":
-                    db.rollback()
-
-                    return {
-                        "status": "duplicate",
-                        "message": (
-                            "This temporary deposit has already been processed."
-                        )
-                    }
-
-                if deposit.currency != "NGN":
-                    raise DepositServiceError(
-                        "The pending deposit currency is unsupported."
-                    )
-
-                if deposit.amount != amount:
-                    raise DepositServiceError(
-                        "The received amount does not match the requested deposit."
-                    )
-
-                if deposit.dedicated_account_id is not None:
-                    raise DepositServiceError(
-                        "Temporary deposit has an unexpected dedicated account."
-                    )
-
-            # --------------------------------------------------
-            # PERMANENT VIRTUAL ACCOUNT
-            # --------------------------------------------------
-
-            else:
-
-                account_id = self.get_account_id(
-                    webhook_tx_ref
+            if account.currency != "NGN":
+                raise DepositServiceError(
+                    "The receiving account currency is unsupported."
                 )
 
-                account = db.scalar(
-                    select(DedicatedAccount)
-                    .where(
-                        DedicatedAccount.id == account_id,
-                        DedicatedAccount.provider == "flutterwave",
-                        DedicatedAccount.status == "active"
-                    )
-                    .with_for_update()
-                )
-
-                if account is None:
-                    raise DepositServiceError(
-                        "No active PaySplit account matches this payment."
-                    )
-
-                if account.currency != "NGN":
-                    raise DepositServiceError(
-                        "The receiving account currency is unsupported."
-                    )
-
-                deposit = None
+            user_id = account.user_id
 
             # --------------------------------------------------
             # DUPLICATE TRANSACTION PROTECTION
@@ -539,16 +316,9 @@ class DepositService:
                 }
 
             # --------------------------------------------------
-            # IDENTIFY THE DEPOSIT OWNER
+            # IDENTIFY THE USER'S MAIN NGN WALLET
             # --------------------------------------------------
 
-            if is_temporary:
-                user_id = deposit.user_id
-
-            else:
-                user_id = account.user_id
-
-            # Always use the user's designated main NGN wallet.
             wallet = db.scalar(
                 select(Wallet)
                 .where(
@@ -579,33 +349,23 @@ class DepositService:
                 )
 
             # --------------------------------------------------
-            # CREATE OR COMPLETE THE DEPOSIT
+            # CREATE THE PERMANENT-ACCOUNT DEPOSIT
             # --------------------------------------------------
 
-            if is_temporary:
+            deposit = Deposit(
+                user_id=user_id,
+                dedicated_account_id=account.id,
+                provider="flutterwave",
+                provider_transaction_id=transaction_id_str,
+                provider_reference=provider_reference,
+                payment_reference=None,
+                amount=amount,
+                currency="NGN",
+                status="successful",
+                verified_at=datetime.now(timezone.utc)
+            )
 
-                deposit.provider_transaction_id = transaction_id_str
-                deposit.provider_reference = provider_reference
-                deposit.verified_at = datetime.now(timezone.utc)
-                deposit.status = "successful"
-
-            else:
-
-                deposit = Deposit(
-                    user_id=user_id,
-                    dedicated_account_id=account.id,
-                    provider="flutterwave",
-                    provider_transaction_id=transaction_id_str,
-                    provider_reference=provider_reference,
-                    payment_reference=None,
-                    amount=amount,
-                    currency="NGN",
-                    status="successful",
-                    verified_at=datetime.now(timezone.utc)
-                )
-
-                db.add(deposit)
-
+            db.add(deposit)
             db.flush()
 
             deposit_id = deposit.id
@@ -647,12 +407,15 @@ class DepositService:
             db.rollback()
 
             # A concurrent webhook may have committed the same
-            # transaction while this request was processing.
+            # transaction or provider reference while this request
+            # was processing.
             existing = db.scalar(
                 select(Deposit).where(
                     Deposit.provider == "flutterwave",
-                    Deposit.provider_transaction_id ==
-                    transaction_id_str
+                    (
+                        (Deposit.provider_transaction_id == transaction_id_str)
+                        | (Deposit.provider_reference == provider_reference)
+                    )
                 )
             )
 
@@ -660,7 +423,8 @@ class DepositService:
                 return {
                     "status": "duplicate",
                     "message": (
-                        "This deposit transaction has already been processed."
+                        "This deposit transaction or provider reference "
+                        "has already been processed."
                     )
                 }
 
@@ -677,7 +441,6 @@ class DepositService:
             )
 
             raise
-
 
         # ------------------------------------------------------
         # DEPOSIT SPLITTING MODE
@@ -807,4 +570,3 @@ class DepositService:
             "currency": "NGN",
             "split": split_result
         }
-

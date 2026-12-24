@@ -1,4 +1,3 @@
-
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -16,6 +15,8 @@ from app.schemas.auth import (
     EmailOTPVerifyRequest,
     EmailOTPResendRequest,
     EmailOTPResponse,
+    PasswordResetRequest,
+    PasswordResetConfirmRequest,
     UserResponse,
     LoginRequest,
     TokenResponse
@@ -30,6 +31,11 @@ from app.core.security import (
 from app.services.email_verification_service import (
     EmailVerificationService,
     EmailVerificationError
+)
+
+from app.services.password_reset_service import (
+    PasswordResetService,
+    PasswordResetError
 )
 
 
@@ -72,11 +78,9 @@ async def register_user(
     )
 
     try:
-        # Create the user first.
         db.add(user)
         db.flush()
 
-        # Every new user receives a main NGN wallet.
         wallet = Wallet(
             user_id=user.id,
             name="Main Wallet",
@@ -88,7 +92,6 @@ async def register_user(
         db.add(wallet)
         db.flush()
 
-        # Create the ledger account linked to the main wallet.
         ledger_account = LedgerAccount(
             user_id=user.id,
             wallet_id=wallet.id,
@@ -100,8 +103,6 @@ async def register_user(
         )
 
         db.add(ledger_account)
-
-        # Save all three records together.
         db.commit()
         db.refresh(user)
 
@@ -117,7 +118,6 @@ async def register_user(
         db.rollback()
         raise
 
-    # Send email verification OTP after successful registration.
     try:
         service = EmailVerificationService(db)
         await service.send_otp(user)
@@ -217,6 +217,45 @@ async def resend_email_otp(
 
 
 @router.post(
+    "/password-reset/request",
+    response_model=EmailOTPResponse
+)
+async def request_password_reset(
+    payload: PasswordResetRequest,
+    db: Session = Depends(get_db)
+):
+    service = PasswordResetService(db)
+
+    return await service.request_reset(
+        email=normalize_email(payload.email)
+    )
+
+
+@router.post(
+    "/password-reset/confirm",
+    response_model=EmailOTPResponse
+)
+def confirm_password_reset(
+    payload: PasswordResetConfirmRequest,
+    db: Session = Depends(get_db)
+):
+    service = PasswordResetService(db)
+
+    try:
+        return service.confirm_reset(
+            email=normalize_email(payload.email),
+            otp=payload.otp,
+            new_password=payload.new_password
+        )
+
+    except PasswordResetError as error:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(error)
+        ) from error
+
+
+@router.post(
     "/login",
     response_model=TokenResponse
 )
@@ -254,7 +293,8 @@ def login_user(
         )
 
     access_token = create_access_token(
-        user_id=str(user.id)
+        user_id=str(user.id),
+        token_version=user.token_version
     )
 
     return {

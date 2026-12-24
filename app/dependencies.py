@@ -1,4 +1,3 @@
-
 from collections.abc import Generator
 from uuid import UUID
 
@@ -31,7 +30,6 @@ def get_current_user(
     db: Session = Depends(get_db)
 ) -> User:
 
-    # First, check whether a token was supplied.
     if credentials is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -39,17 +37,22 @@ def get_current_user(
             headers={"WWW-Authenticate": "Bearer"}
         )
 
-    # Extract the actual JWT.
     token = credentials.credentials
 
-    # Verify the JWT and extract the user's ID.
     try:
         payload = decode_access_token(token)
 
         user_id = payload.get("sub")
+        token_version = payload.get("tv")
 
         if not user_id:
             raise ValueError("Token has no subject")
+
+        if (
+            isinstance(token_version, bool)
+            or not isinstance(token_version, int)
+        ):
+            raise ValueError("Token has no valid session version")
 
         user_uuid = UUID(user_id)
 
@@ -60,10 +63,13 @@ def get_current_user(
             headers={"WWW-Authenticate": "Bearer"}
         )
 
-    # Retrieve the user from PostgreSQL.
     user = db.get(User, user_uuid)
 
-    if user is None or not user.is_active:
+    if (
+        user is None
+        or not user.is_active
+        or user.token_version != token_version
+    ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired authentication token",

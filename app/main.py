@@ -1,4 +1,7 @@
 
+import asyncio
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -13,10 +16,31 @@ from app.routers.transactions import router as transactions_router
 from app.routers.pay_schedule import router as pay_schedule_router
 from app.routers import schedule_runner
 
+from app.services.scheduled_split_worker import scheduled_split_worker
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    worker_task = asyncio.create_task(
+        scheduled_split_worker()
+    )
+
+    try:
+        yield
+    finally:
+        worker_task.cancel()
+
+        try:
+            await worker_task
+        except asyncio.CancelledError:
+            pass
+
+
 app = FastAPI(
     title="PaySplit API",
     description="Backend API for automated income distribution",
-    version="1.0.0"
+    version="1.0.0",
+    lifespan=lifespan
 )
 
 # Allow the PaySplit frontend to communicate with this backend.
@@ -46,6 +70,7 @@ app.include_router(payments_router)
 app.include_router(transactions_router)
 app.include_router(pay_schedule_router)
 app.include_router(schedule_runner.router, prefix="/api/v1")
+
 
 @app.get("/")
 def root():
